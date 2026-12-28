@@ -1,0 +1,26 @@
+http:
+  port: 80
+server:
+  cacheDir: /home/filebrowser/data/tmp
+  cacheDirMaxSizeMB: 2048
+  sources:
+    - path: /srv/Storage
+      name: Storage
+      config: &c
+        defaultEnabled: true
+        defaultPermissions: { view: true, download: true, modify: true, create: true, delete: true }
+        rules:
+          - folderPath: "/lost+found"
+auth:
+  tokenExpirationHours: 24
+  methods:
+    password:
+      adminUsername: admin
+      minLength: 12
+frontend:
+  name: Files
+userDefaults:
+  ui:
+    darkMode: true
+  account:
+    permissions: { share: true }

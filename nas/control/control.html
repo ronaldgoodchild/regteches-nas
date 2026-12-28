@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Control Panel</title>
+<!-- REGTeches Control Panel. Author: Ronald Goodchild -->
+<style nonce="__NONCE__">
+*{box-sizing:border-box;margin:0}
+:root{--glass:rgba(16,34,68,.72);--line:rgba(255,255,255,.16);--dim:rgba(255,255,255,.74);--blue:#2f7df0;color-scheme:dark}
+html,body{height:100%}
+body{font-family:Inter,"Segoe UI Variable","Segoe UI",system-ui,sans-serif;color:#fff;background:#12305c;font-size:14px;line-height:1.45;overflow-x:hidden}
+#wall{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;filter:brightness(.55);z-index:-1}
+button,input{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer}
+:focus-visible{outline:3px solid #7cc0ff;outline-offset:2px;border-radius:12px}
+[hidden]{display:none!important}
+main{width:min(1240px,100%);margin:0 auto;padding:26px 18px 60px}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:24px}
+h1{font-size:clamp(21px,3.4vw,28px);margin-right:auto}
+h2{font-size:17px;margin:0 0 4px}
+.btn{padding:8px 16px;border-radius:13px;background:rgba(255,255,255,.15);font-weight:600;white-space:nowrap;text-decoration:none;color:#fff;font-size:13.5px}
+.btn:hover{background:rgba(255,255,255,.27)}.btn.go{background:var(--blue)}.btn.go:hover{background:#4d92f7}.btn.stop{background:#a32638}.btn.stop:hover{background:#c23449}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.grid{display:grid;grid-template-columns:repeat(6,1fr);gap:14px;margin-bottom:22px}
+h3{font-size:14px;color:var(--dim);margin:0 0 10px 4px}
+input[type=search]{width:100%;font:inherit;padding:10px 14px;border-radius:14px;border:1px solid var(--line);background:rgba(6,16,36,.65);color:#fff}input[type=search]::placeholder{color:var(--dim)}
+#find{max-width:360px;margin:0 0 20px}
+#cols{display:grid;grid-template-columns:minmax(0,1fr);gap:20px;align-items:start}#side{display:none}
+@media(min-width:1000px){#cols.in{grid-template-columns:235px minmax(0,1fr)}.in #side{display:block;position:sticky;top:18px;max-height:calc(100vh - 36px);overflow-y:auto;padding:14px 12px;margin:0}}
+#side h3{margin:14px 0 4px 8px;font-size:12.5px}#side a{display:flex;gap:11px;align-items:center;padding:7px 9px;border-radius:12px;color:#fff;text-decoration:none;font-size:14px}#side a:hover{background:rgba(255,255,255,.12)}#side a[aria-current]{background:var(--blue)}
+#side .ico{width:27px;height:27px;border-radius:8px;font-size:15px;box-shadow:none}
+dl{display:grid;grid-template-columns:minmax(110px,190px) 1fr;gap:0 16px;margin-top:8px}dl>*{padding:9px 0;border-top:1px solid rgba(255,255,255,.1);overflow-wrap:anywhere;margin:0}dt{color:var(--dim)}
+.tile{display:flex;flex-direction:column;align-items:center;text-align:center;gap:8px;padding:24px 12px;border-radius:24px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);transition:transform .15s}
+.tile:hover{transform:translateY(-4px)}
+.ico{width:66px;height:66px;border-radius:18px;display:grid;place-items:center;font-size:33px;box-shadow:0 8px 20px rgba(0,0,0,.35)}
+.i1{background:linear-gradient(#ff7a70,#c0342b)}.i2{background:linear-gradient(#39c5f3,#1360c9)}.i3{background:linear-gradient(#ffc45c,#d97706)}.i4{background:linear-gradient(#a78bfa,#5b35c9)}.i5{background:linear-gradient(#43d19e,#0d7a57)}.i6{background:linear-gradient(#5fa8ff,#1d4fb8)}.i7{background:linear-gradient(#ffd75e,#b45309)}.i8{background:linear-gradient(#4adede,#0e7490)}.i9{background:linear-gradient(#56637a,#0c1322)}.j1{background:linear-gradient(#5eead4,#0f766e)}.j2{background:linear-gradient(#ff9d6e,#c2410c)}.j3{background:linear-gradient(#7dc4ff,#2563eb)}.j4{background:linear-gradient(#a3e06a,#3f7d12)}.j5{background:linear-gradient(#d8a4ff,#7e22ce)}
+.k1{background:linear-gradient(#93a8c9,#33507f)}.tile b{font-size:15.5px}.tile span:last-child{color:var(--dim);font-size:13px}.tile .alert{color:#ffcf7d!important}
+.box{padding:18px 20px;border-radius:22px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);margin-bottom:16px}
+.dim{color:var(--dim)}.box>p.dim{margin-bottom:10px;font-size:13.5px}
+.row{display:flex;align-items:center;gap:8px 14px;padding:12px 0;border-top:1px solid rgba(255,255,255,.1);flex-wrap:wrap}
+.row .t{flex:1 1 250px;min-width:0}.row .t b{display:block;font-size:14.5px}.row .t small{color:var(--dim);font-size:12.8px;overflow-wrap:anywhere}
+.row .acts{display:flex;gap:7px;flex-wrap:wrap}
+.tag{padding:3px 11px;border-radius:11px;font-size:12.5px;font-weight:600;background:rgba(255,255,255,.14)}
+.tag.ok{background:#1f7a4d}.tag.bad{background:#a32638}.tag.warn{background:#8a5a00}.tag.run{background:#1f5fc0}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:11px;margin-top:12px}
+.card{padding:13px 15px;border-radius:16px;background:rgba(255,255,255,.08);color:var(--dim);font-size:13px}.card b{display:block;color:#fff;font-size:17px}.card.warn{box-shadow:inset 0 0 0 1.5px #ffb84d}
+.top{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
+label.sw{display:flex;align-items:center;gap:14px;padding:11px 0;border-top:1px solid rgba(255,255,255,.1);cursor:pointer}
+label.sw>span{flex:1}label.sw b{display:block}label.sw small{color:var(--dim)}
+input[type=checkbox]{appearance:none;-webkit-appearance:none;flex:none;width:46px;height:27px;border-radius:14px;background:rgba(255,255,255,.24);position:relative;cursor:pointer;transition:background .15s}
+input[type=checkbox]::after{content:"";position:absolute;left:3px;top:3px;width:21px;height:21px;border-radius:50%;background:#fff;transition:left .15s}
+input[type=checkbox]:checked{background:#2aa36b}input[type=checkbox]:checked::after{left:22px}
+input[type=password],input[type=time],input[type=text],select{color:#fff;padding:10px 13px;border-radius:12px;border:1px solid var(--line);background:rgba(6,16,36,.65)}
+#form form{display:grid;gap:13px;margin-top:12px}#form label{display:grid;gap:5px;font-size:13.5px}#form label.sw{display:flex;border:0;padding:2px 0}#form select,#form input:not([type=checkbox]){width:100%;font:inherit}#form option{background:#10244a}#ferr{color:#ffb3bd;margin:0;min-height:20px}
+#login .keep{display:flex;gap:11px;align-items:center;text-align:left;font-size:13px;color:var(--dim);cursor:pointer}
+.times{display:flex;gap:16px;align-items:center;flex-wrap:wrap;padding:11px 0}
+#login{max-width:390px;margin:12vh auto 0;text-align:center}#login form{display:grid;gap:12px;margin-top:16px}#login .ico{margin:0 auto 12px}
+#first{max-width:440px;margin:8vh auto 0;text-align:center}#first form{display:grid;gap:12px;margin-top:16px}#first .ico{margin:0 auto 12px}#first .dim{font-size:13.5px;margin-top:8px}
+#err,#cerr{color:#ffb3bd;min-height:21px;margin-top:8px}code{background:rgba(0,0,0,.4);padding:3px 8px;border-radius:7px;font-size:13px}
+#busy{display:flex;align-items:center;gap:12px;flex-wrap:wrap}#busy b{flex:1}
+.spin{width:19px;height:19px;border-radius:50%;border:3px solid rgba(255,255,255,.28);border-top-color:#fff;animation:s 1s linear infinite}@keyframes s{to{transform:rotate(360deg)}}
+dialog{margin:auto;width:min(480px,calc(100% - 26px));max-height:88vh;padding:22px;border-radius:22px;border:1px solid var(--line);background:#10244a;color:#fff;box-shadow:0 30px 80px rgba(0,0,0,.6)}
+dialog::backdrop{background:rgba(4,12,28,.65)}dialog p{margin:8px 0 18px;color:var(--dim)}dialog .acts{display:flex;justify-content:flex-end;gap:10px}
+#log{width:min(960px,calc(100% - 26px))}#log h2{margin-bottom:12px}
+pre{background:#071226;border-radius:14px;padding:14px;max-height:58vh;overflow:auto;font:12.5px/1.5 Consolas,ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:14px}
+#toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);max-width:calc(100% - 30px);padding:12px 20px;border-radius:16px;background:#1f7a4d;font-weight:600;box-shadow:0 12px 34px rgba(0,0,0,.5);z-index:9}#toast.bad{background:#a32638}
+footer{text-align:center;color:var(--dim);font-size:12px;margin-top:26px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr));gap:16px;align-items:start}.bays,.kinds{display:grid;gap:9px}
+.bay{display:flex;align-items:center;gap:13px;padding:10px 13px;border-radius:14px;text-align:left;background:rgba(6,16,36,.55);border:1.5px solid rgba(255,255,255,.2);width:100%}.bay:hover,.kind:hover{border-color:#7cc0ff}.bay svg{width:62px;flex:none}.bay .t{flex:1;min-width:0}.bay b,.bay small,.kind b,.kind small,.result b,.result small{display:block}.bay small,.kind small,.result small{color:var(--dim);font-size:12.6px;overflow-wrap:anywhere}
+.bay.on,.kind.on{border-color:#5aa2ff;background:rgba(47,125,240,.32)}.bay.lock{border-style:dashed}.bay.warn{border-color:#ffb84d}.bay.bad{border-color:#ff6b6b;background:rgba(163,38,56,.35)}.bay.on.warn{box-shadow:inset 0 0 0 1px #5aa2ff}.tower .add{margin:12px 0 0;font-size:13px}
+.kind{padding:11px 14px;border-radius:14px;text-align:left;background:rgba(6,16,36,.45);border:1.5px solid rgba(255,255,255,.2)}.result{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-top:14px;padding:13px 15px;border-radius:16px;background:rgba(255,255,255,.08)}.result b{font-size:22px}
+progress{appearance:none;-webkit-appearance:none;width:100%;height:12px;border:0;border-radius:6px;background:rgba(255,255,255,.18);overflow:hidden}progress::-webkit-progress-bar{background:transparent}progress::-webkit-progress-value{background:#4d92f7;border-radius:6px}progress::-moz-progress-bar{background:#4d92f7}
+.prog{padding:4px 0 8px}.help{padding:12px 15px;border-radius:14px;background:rgba(163,38,56,.35)}.steps{margin:8px 0 0;padding-left:20px;display:grid;gap:4px}p.alert,#form p.alert{color:#ffcf7d;margin:8px 0}#form .dim p{margin:0 0 8px}
+@media(max-width:560px){.bay{flex-wrap:wrap;gap:9px}.bay svg{width:48px}}
+@media(max-width:860px){.grid{grid-template-columns:repeat(3,1fr)}}@media(max-width:560px){.grid{grid-template-columns:1fr 1fr;gap:11px}#find{max-width:none}dl{grid-template-columns:105px 1fr}.tile{padding:18px 8px}main{padding:18px 12px 60px}.box{padding:15px}.btn{padding:9px 13px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation-duration:3s!important}}
+</style>
+</head>
+<body>
+<img id="wall" src="wallpaper.jpg" alt="">
+<main>
+ <section id="login" class="box" hidden>
+  <div class="ico i4">🔐</div><h1>Control Panel</h1>
+  <form id="lf"><input id="un" type="text" name="username" value="admin" autocomplete="username" aria-label="User name" spellcheck="false" required><input id="pw" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password" required><label class="keep"><input type="checkbox" id="keep"><span>Keep me signed in on this device for 30 days</span></label><button class="btn go">Sign in</button></form>
+  <p id="err" role="alert"></p>
+  <div id="setup" hidden><p>No password has been set yet. On the server itself, or over SSH, type:</p><p><code>sudo regnas-password</code></p><p class="dim">Then come back here and reload the page.</p></div>
+ </section>
+ <section id="first" class="box" hidden>
+  <div class="ico i7">🔑</div><h1>Choose your own password</h1>
+  <p class="dim">You are using the starting password. Choose your own to go on. It becomes the password for everything on this server: this panel, the shared folders, Files, Portainer, Docker Updates, Settings and SSH. The user name stays <b>admin</b>.</p>
+  <form id="cf"><input type="text" name="username" value="admin" autocomplete="username" hidden><input id="c0" type="password" autocomplete="current-password" placeholder="Starting password" aria-label="Starting password" required><input id="c1" type="password" autocomplete="new-password" minlength="12" maxlength="64" placeholder="New password (12 or more characters)" aria-label="New password" required><input id="c2" type="password" autocomplete="new-password" placeholder="Type it again" aria-label="New password again" required><button class="btn go">Change it</button></form>
+  <p id="cerr" role="alert"></p>
+ </section>
+ <div id="panel" hidden>
+  <header><button class="btn" id="back" hidden>‹ Back</button><h1 id="title"></h1><a class="btn" id="home">🏠 Home screen</a><button class="btn" id="out">Sign out</button></header>
+  <div id="busy" class="box" role="status" hidden></div>
+  <input id="find" type="search" placeholder="🔍 Search the Control Panel" aria-label="Search the Control Panel" autocomplete="off">
+  <div id="cols"><nav id="side" class="box" aria-label="Control Panel"></nav><div id="view"></div></div>
+ </div>
+ <footer>REGTeches · Ronald Goodchild</footer>
+</main>
+<dialog id="ask" aria-labelledby="aq"><h2 id="aq"></h2><p id="at"></p><div class="acts"><button class="btn" id="no">Cancel</button><button class="btn" id="yes"></button></div></dialog>
+<dialog id="form" aria-labelledby="fq"><h2 id="fq"></h2><form id="ff" autocomplete="off"><div id="fb"></div></form></dialog>
+<dialog id="log" aria-labelledby="lt"><h2 id="lt"></h2><pre id="lp" tabindex="0"></pre><div class="acts"><button class="btn" id="lr">Refresh</button><button class="btn go" id="lc">Close</button></div></dialog>
+<div id="toast" role="status" hidden></div>
+<script nonce="__NONCE__">
+const $=s=>document.querySelector(s);let S=null,last='',touched=Date.now(),timer,gone=false,sent=0;
+const el=(t,c,...k)=>{const e=document.createElement(t);if(c)e.className=c;e.append(...k.filter(x=>x!=null));return e};
+const btn=(text,fn,c)=>{const b=el('button','btn'+(c?' '+c:''),text);b.type='button';b.onclick=fn;return b};
+const size=b=>{const u=['B','KB','MB','GB','TB'];let i=0;while(b>=1000&&i<4){b/=1000;i++}return b.toFixed(b<10&&i>2?2:b<100&&i>2?1:0)+' '+u[i]};
+const when=t=>{if(!t)return'never';const d=new Date(t*1000),h=d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}),n=new Date(),day=x=>new Date(x.getFullYear(),x.getMonth(),x.getDate()),k=Math.round((day(d)-day(n))/864e5);return(k===0?'today':k===1?'tomorrow':k===-1?'yesterday':d.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'}))+' '+h};
+const span=s=>{const m=Math.floor(s/60);return m<60?m+' min':m<2880?Math.floor(m/60)+' hours':Math.floor(m/1440)+' days'};
+const tag=(text,c)=>el('span','tag '+(c||''),text);
+const row=(name,about,...acts)=>el('div','row',el('div','t',el('b','',name),el('small','',about)),...acts);
+const acts=(...k)=>el('div','acts',...k);
+const card=(label,value,note,warn)=>el('div','card'+(warn?' warn':''),label,el('b','',value),note||'');
+const box=(title,about,...k)=>el('section','box',el('h2','',title),about?el('p','dim',about):null,...k);
+const plural=(n,w)=>n+' '+w+(n===1?'':'s');
+let tt;function toast(text,bad){const t=$('#toast');t.textContent=text;t.className=bad?'bad':'';t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,bad?7000:4000)}
+async function api(path,body){const idle=Date.now()-touched>60000;const r=await fetch(path,{method:body?'POST':'GET',headers:{...(body?{'Content-Type':'application/json','X-RegNAS':'control'}:{}),...(idle?{'X-Idle':'1'}:{})},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(130000)});
+ const d=await r.json().catch(()=>({text:'The server gave no answer.'}));if(r.status===401&&path!=='api/login'){signedOut(d.ready);throw{quiet:true}}if(r.status===403&&d.change){firstTime();throw{quiet:true}}if(!r.ok)throw{text:d.text};return d}
+function firstTime(){clearTimeout(timer);$('#login').hidden=$('#panel').hidden=true;$('#first').hidden=false;$($('#c0').value?'#c1':'#c0').focus()}
+function signedOut(ready){S=null;last='';clearTimeout(timer);$('#panel').hidden=$('#first').hidden=true;$('#login').hidden=false;$('#lf').hidden=ready===false;$('#setup').hidden=ready!==false;document.querySelectorAll('dialog[open]').forEach(d=>d.close());if(ready!==false)$('#pw').focus()}
+const fail=e=>{if(!e.quiet)toast(e.text||'The server is not answering.',true)};
+async function act(action,target,more){try{const d=await api('api/do',{action,target,...more});toast(d.text);load();return true}catch(e){fail(e);return false}}
+let onYes;function ask(q,text,yes,fn,danger){$('#aq').textContent=q;$('#at').textContent=text;const y=$('#yes');y.textContent=yes;y.className='btn '+(danger?'stop':'go');onYes=fn;$('#ask').showModal();$('#no').focus()}
+$('#yes').onclick=()=>{$('#ask').close();onYes()};$('#no').onclick=()=>$('#ask').close();
+// a small window with fields: [id, label, type, choices or note]
+function form(title,note,fields,yes,send){const f=$('#ff'),E=el('p');E.id='ferr';E.setAttribute('role','alert');$('#fq').textContent=title;const go=el('button','btn '+(yes.startsWith('Erase')?'stop':'go'),yes),no=btn('Cancel',()=>$('#form').close());
+ f.replaceChildren(...(note?[el('div','dim',note)]:[]),...fields.map(([id,label,type,more,first])=>{let i;if(type==='select'){i=el('select');for(const[v,t]of more){const o=el('option','',t);o.value=v;i.append(o)}if(first)i.value=first}else{i=el('input');i.type=type;if(type==='password')i.autocomplete=more||'new-password'}i.id='f-'+id;i.name=id;
+  return type==='checkbox'?el('label','sw',el('span','',el('b','',label),el('small','',more||'')),i):el('label','',label,i)}),E,el('div','acts',no,go));
+ f.onsubmit=async e=>{e.preventDefault();E.textContent='';const v={};for(const[id,,type]of fields)v[id]=type==='checkbox'?$('#f-'+id).checked:$('#f-'+id).value;go.disabled=true;try{const d=await send(v);$('#form').close();toast(d.text);info(true)}catch(x){E.textContent=x.text||'The server is not answering.'}go.disabled=false};
+ $('#form').showModal();$('#f-'+fields[0][0]).focus()}
+const twice=v=>{if(v.p1!==v.p2)throw{text:'The two passwords are not the same.'}};
+// numbers that take a moment to collect, only for the page that is open
+const I={};let infoAt=0;async function info(now){const v=location.hash.slice(1),k=VIEWS[v]&&VIEWS[v].info;if(!k||!S||gone||(!now&&Date.now()-infoAt<15000))return;infoAt=Date.now();try{const d=await api('api/info?what='+k),old=JSON.stringify(I[k]);I[k]=d;if(JSON.stringify(d)!==old&&location.hash.slice(1)===v)draw()}catch(e){fail(e)}}
+async function change(action,more){try{const d=await api('api/do',{action,...more});toast(d.text);info(true)}catch(e){fail(e);draw()}}
+const flip=(on,name,about,fn,busy)=>{const i=el('input');i.type='checkbox';i.checked=on;i.disabled=!!busy;i.onchange=()=>{i.checked=on;fn(!on)};return el('label','sw',el('span','',el('b','',name),el('small','',about)),i)};
+const wait=()=>[box('Loading...','')];
+async function copy(text){try{await navigator.clipboard.writeText(text);toast('Copied')}catch(e){toast(text)}}
+let logArgs;async function log(title,kind,name){logArgs=[title,kind,name];$('#lt').textContent=title;const p=$('#lp');if(!$('#log').open){p.textContent='Loading...';$('#log').showModal()}try{const d=await api(`api/log?kind=${kind}&name=${encodeURIComponent(name)}`);p.textContent=d.text.trim()||'Nothing in the log yet.';p.scrollTop=p.scrollHeight}catch(e){if(!e.quiet)p.textContent=e.text||'The log could not be read.'}}
+$('#lr').onclick=()=>log(...logArgs);$('#lc').onclick=()=>$('#log').close();
+
+const working=()=>S.tasks.find(t=>t.end==null);
+const off=b=>{if(working())b.disabled=true;return b};
+const VIEWS={
+ tasks:{name:'Task Scheduler',icon:'🗓️',c:'i1',note(){const f=S.jobs.filter(j=>j.ok===false),r=S.jobs.filter(j=>j.running);return f.length?[plural(f.length,'job')+' failed',1]:r.length?[r[0].name+' running']:['All jobs OK']},
+  draw(){return[box('Jobs','These run by themselves. You can also start one now.',...S.jobs.map(j=>row(j.name,j.about,
+    el('div','t dim',`Last: ${when(j.last)}`,el('br'),j.next?`Next: ${when(j.next)}`:j.running?'':'Not scheduled'),
+    tag(j.running?'Running':j.ok===false?'Failed':j.last?'OK':'Not run yet',j.running?'run':j.ok===false?'bad':j.last?'ok':''),
+    acts((()=>{const b=btn('Run now',()=>j.ask?ask('Run '+j.name+' now?','All apps pause for about a minute while it runs.','Run now',()=>act('job',j.unit)):act('job',j.unit));b.disabled=j.running||!!working();return b})(),btn('Log',()=>log(j.name,'job',j.unit)))))),history()]}},
+ apps:{name:'Apps',icon:'📦',c:'i4',note(){const b=S.apps.filter(a=>a.state==='bad'||(a.state==='stopped'&&!a.chosen)||a.state==='partly'),r=S.apps.filter(a=>a.state==='running').length;return b.length?[plural(b.length,'app')+' need a look',1]:[`${r} of ${S.apps.length} running`]},
+  draw(){const T={running:['Running','ok'],starting:['Starting','run'],stopped:['Down','bad'],partly:['Partly running','warn'],bad:['Not healthy','bad']};
+   const W={ntfy:' No alerts reach your phone while it is off.',home:' The home screen goes away until you start it again. This Control Panel keeps working.',files:' You can\'t open your files in the browser while it is off.'};
+   return[box('Apps','An app you stop here stays stopped, without an alert, until you start it or the server restarts.',...S.apps.map(a=>{const on=a.up>0;return row(a.name,a.about+(on?` · ${a.cpu}% processor · ${size(a.mem)} memory`:''),a.chosen&&!on?tag('Stopped by you'):tag(...T[a.state]),a.update?tag('Update ready','warn'):null,
+    acts(on?off(btn('Restart',()=>ask(`Restart ${a.name}?`,'It is away for a few seconds.','Restart',()=>act('restart',a.id)))):null,
+     on?off(btn('Stop',()=>ask(`Stop ${a.name}?`,'It stays off until you start it again.'+(W[a.id]||''),'Stop',()=>act('stop',a.id),true))):null,
+     a.up<a.all?off(btn('Start',()=>act('start',a.id),'go')):null,...(a.containers.length===1?[btn('Log',()=>log(a.name,'app',a.containers[0]))]:[btn('Logs',()=>pick(a))])))})),history()]}},
+ updates:{name:'Update & Restore',icon:'🔄',c:'i2',note(){const n=S.packages.length,a=S.apps.filter(x=>x.update).length;return S.reboot?['Restart needed',1]:n||a?[plural(n+a,'update')+' ready',1]:['Up to date']},
+  draw(){const up=S.apps.filter(a=>a.update),n=S.packages.length,sec=S.packages.filter(p=>p.security).length,b=S.backups[0];return[
+   box('System',S.reboot?'A restart is needed to finish earlier updates. Use Hardware & Power.':n?`${plural(n,'update')} ready${sec?`, ${sec} for security`:''}.`:'Everything is up to date. Security fixes install by themselves every night.',
+    el('div','top',off(btn('Check now',()=>act('check'))),n?off(btn('Install updates',()=>ask('Install '+plural(n,'system update')+'?','Apps keep running. If Docker itself is updated, the panel tells you when a restart is needed.','Install',()=>act('system')),'go')):null),
+    ...S.packages.slice(0,60).map(p=>row(p.name,`${p.old} → ${p.new}`,p.security?tag('Security','warn'):null))),
+   box('Apps',!S.app_updates_known?'The list from Docker Updates could not be read.':up.length?`Newest settings backup: ${b?when(b.at):'none'}. Make a new one first if that is old.`:'All apps are up to date. Docker Updates looks every morning at 8.',
+    ...up.map(a=>row(a.name,a.about,acts(off(btn('Update',()=>ask(`Update ${a.name}?`,'It is away for a minute while the new version starts. Your data stays.','Update',()=>act('update',a.id)),'go'))))),
+    up.length>1?el('div','top',off(btn('Update all',()=>ask(`Update ${up.length} apps?`,'Each one is away for a minute. Your data stays.','Update all',()=>act('update-all')),'go'))):null),
+   box('Backups',`App settings are saved every night in Backups on Storage, and kept for 14 days.`,
+    el('div','top',(()=>{const j=S.jobs[0],x=btn(j.running?'Backing up...':'Back up now',()=>ask('Back up now?','All apps pause for about a minute.','Back up',()=>act('job','regnas-backup')),'go');x.disabled=j.running||!!working();return x})(),btn('Log',()=>log('Settings backup','job','regnas-backup'))),
+    ...S.backups.map(f=>row(when(f.at).replace(/^./,c=>c.toUpperCase()),f.name,el('span','dim',size(f.size)))),
+    el('p','dim','To put one back, type in the Terminal: sudo regnas-restore. Your files in Storage are not in it: keep a second copy of those on another drive or computer.')),history()]}},
+ power:{name:'Hardware & Power',icon:'💡',c:'i3',note(){const m=S.machine,h=S.drives.filter(d=>drivebad(d));return m.cpu_temp>=85?[`Processor ${m.cpu_temp}°C`,1]:h.length?[plural(h.length,'drive')+' to check',1]:[m.cpu_temp!=null?`Processor ${m.cpu_temp}°C`:'OK']},
+  draw(){const m=S.machine;return[
+   S.health_age>90?box('The health check is not answering','The numbers below are old.'):null,
+   box('Machine',`${m.os||''} · running for ${span(m.uptime||0)}`,el('div','cards',card('Processor',m.cpu_temp!=null?m.cpu_temp+'°C':'n/a',m.cpu_temp>=85?'Hot':'Best under 85°C',m.cpu_temp>=85),card('Load',(m.load||[0])[0]+' of '+(m.cores||0),'threads in use'),card('Memory',size(m.mem_used||0),'of '+size(m.mem_total||0)))),
+   box('Drives','',el('div','cards',...S.drives.map(d=>!d.online?card(d.name,'Not connected','',true):card(d.name,d.passed===false?'Failing':drivebad(d)?'Needs a look':'Healthy',[d.temp!=null?d.temp+'°C':'',size(d.free)+' free',d.hours?(d.hours/8766).toFixed(1)+' years of use':''].filter(Boolean).join(' · '),drivebad(d)))),
+    ...S.problems.filter(p=>/^(mount|ro|smart|sectors|full|hot|cable|diskerr|raid|mismatch|cputemp)\b/.test(p.key)).map(p=>row(p.title,p.tip,tag(p.level==='bad'?'Problem':'To check',p.level==='bad'?'bad':'warn')))),
+   box('Power','Both close every app safely first. They wait if a backup or an update is still running.',el('div','top',
+    off(btn('🔁 Restart',()=>ask('Restart the server?','Everything on it is away for about 3 minutes: photos, downloads, shared folders, alerts and this page. All apps come back by themselves, also the ones you stopped.','Restart',()=>power('reboot'),true))),
+    off(btn('⏻ Shut down',()=>ask('Shut the server down?','Everything on it stays off. You have to press the power button on the server to turn it on again.','Shut down',()=>power('poweroff'),true),'stop'))))]}},
+ alerts:{name:'Notification',icon:'🔔',c:'i5',note(){const n=S.alerts.off.length;return n?[plural(n,'kind')+' switched off']:S.alerts.quiet.on?[`Quiet ${nice(S.alerts.quiet.from)} - ${nice(S.alerts.quiet.to)}`]:['All alerts on']},
+  draw(){const a=S.alerts,K=[['apps','Apps','An app stops, crashes or is not healthy'],['drives','Drives','Failing, full, hot or a bad cable'],['system','Server','Heat, memory, network, services, restart needed'],['backups','Backups','The nightly backup failed'],['updates','App updates','A new version of an app is out']];
+   const save=()=>{const f=$('#from').value,t=$('#to').value;if(!f||!t)return;act('alerts','',{off:K.map(k=>k[0]).filter(k=>!$('#k-'+k).checked),quiet:{on:$('#q').checked,from:f,to:t,urgent:$('#u').checked}}).then(ok=>{if(!ok)draw()})};
+   const sw=(id,on,name,about)=>{const i=el('input');i.type='checkbox';i.id=id;i.checked=on;i.onchange=save;return el('label','sw',el('span','',el('b','',name),el('small','',about)),i)};
+   const time=(id,v,name)=>{const i=el('input');i.type='time';i.id=id;i.value=v;i.onchange=save;return el('label','',name+' ',i)};
+   return[box('Send these to my phone','Changes are saved right away.',...K.map(k=>sw('k-'+k[0],!a.off.includes(k[0]),k[1],k[2]))),
+    box('Quiet hours','Alerts wait and come together when quiet hours end.',sw('q',a.quiet.on,'Use quiet hours',S.held?plural(S.held,'alert')+' waiting now':'Nothing is waiting'),el('div','times',time('from',a.quiet.from,'From'),time('to',a.quiet.to,'to')),sw('u',a.quiet.urgent,'Let red alerts through','For example a failed backup or a drive that stops working')),
+    box('Test','This goes out even when alerts are switched off or it is quiet.',el('div','top',btn('Send a test',()=>act('test'),'go'))),
+    box('Get them on your phone','Your phone gets them while it is on your home network. For alerts elsewhere, set up Tailscale under External Access.',list([['1. Get the app','ntfy, from the App Store or Google Play'],['2. Add a subscription',S.phone.topic],['3. Use another server',S.phone.url]]),el('div','top',btn('Copy the name',()=>copy(S.phone.topic)),btn('Copy the server',()=>copy(S.phone.url))))]}}};
+Object.assign(VIEWS,{
+ users:{name:'User & Group',icon:'👥',c:'j1',info:'users',note:()=>['Who can open folders'],draw(){const d=I.users;if(!d)return wait();const T={none:'No access',read:'Read only',write:'Read and change'};
+  const rights=u=>form(`What can ${u.name} open?`,'PCs that are connected now reconnect by themselves.',d.shares.map((s,i)=>['s'+i,s.name+(s.readonly?' (read only for everybody)':''),'select',['none','read','write'].map(k=>[k,T[k]]),u.access[s.name]]),'Save',v=>api('api/do',{action:'user-access',name:u.name,access:Object.fromEntries(d.shares.map((s,i)=>[s.name,v['s'+i]]))}));
+  return[box('People','Give family or other PCs their own name and password for shared folders. They can\'t sign in to the server itself or this panel.',el('div','top',btn('Add a user',()=>form('Add a user','',[['name','Name, in small letters','text'],['p1','Password (8 or more characters)','password'],['p2','Type it again','password']],'Add',v=>{twice(v);return api('api/do',{action:'user-add',name:v.name,password:v.p1})}),'go')),
+   row(d.owner,(d.full?d.full+' · ':'')+'the owner, can open and change everything',tag('Owner','run')),
+   ...d.users.map(u=>{const a=Object.entries(u.access).filter(x=>x[1]!=='none');return row(u.name,a.length?a.map(([n,k])=>n+(k==='read'?' (read only)':'')).join(', '):'No folders yet',acts(btn('Folders',()=>rights(u),a.length?'':'go'),btn('Password',()=>form(`New password for ${u.name}`,'',[['p1','Password (8 or more characters)','password'],['p2','Type it again','password']],'Change',v=>{twice(v);return api('api/do',{action:'user-password',name:u.name,password:v.p1})})),btn('Remove',()=>ask(`Remove ${u.name}?`,'They can no longer open your shared folders. Their files stay on the drives.','Remove',()=>change('user-remove',{name:u.name}),true))))}))]}},
+ network:{name:'Network',icon:'🔌',c:'j2',info:'network',note:()=>['Address and speed'],draw(){const d=I.network;if(!d)return wait();return[box('Connection','',el('div','top',btn('Test the connection',()=>{toast('Testing...');change('net-test')},'go')),list([['Name on the network',d.host],['Router',d.router||'not found'],['Address from',d.auto?'the router (automatic)':'set by hand'],['Name server',d.dns.join(', ')]])),
+  box('Network ports','',...d.cards.map(c=>row(c.name==='tailscale0'?'Tailscale':c.name,[c.ip,c.up&&c.speed>0?(c.speed>=1000?c.speed/1000+' Gb/s':c.speed+' Mb/s'):'',c.mac,c.up?`${size(c.rx)} in, ${size(c.tx)} out since the last restart`:'',c.errors?plural(c.errors,'error'):''].filter(Boolean).join(' · '),c.main?tag('Main','run'):null,tag(c.up?'Connected':'No cable',c.up?'ok':'')))),
+  box('Changing the address','To keep the same address, reserve it in your router for the main port. It is not changed here on purpose: a mistake would cut you off from the server.')]}},
+ center:{name:'Info Center',icon:'ℹ️',c:'j3',info:'center',note:()=>['About this server'],draw(){const d=I.center;if(!d)return wait();return[box('Hardware','',list([['Computer',d.model],['Service tag',d.serial],['Processor',`${d.cpu}, ${d.threads} threads`],['Memory',(d.memory/2**30).toFixed(1)+' GB'],['Graphics',d.graphics.join(', ')],['BIOS',d.bios]])),
+  box('Software','',list([['Name',d.host],['System',d.os],['Kernel',d.kernel],['Running for',span(S.machine.uptime||0)],...Object.entries(d.versions)])),
+  box('Drives','',...d.disks.map(x=>row(x.model||'Drive',`${x.name} · ${x.usb?'USB drive':x.ssd?'SSD':'Hard drive'}`,el('span','dim',size(x.size)))))]}},
+ region:{name:'Regional Options',icon:'🕒',c:'j4',info:'region',note:()=>['Time and time zone'],draw(){const d=I.region;if(!d)return wait();return[box('Time','',list([['Time on the server',d.now],['Time zone',d.zone.replaceAll('_',' ')]]),el('div','top',btn('Change the time zone',()=>form('Time zone','The nightly jobs follow the new time. Most apps keep the time zone they were installed with.',[['zone','Time zone','select',d.zones.map(z=>[z,z.replaceAll('_',' ')]),d.zone]],'Change',v=>api('api/do',{action:'timezone',zone:v.zone})))),
+  flip(d.ntp,'Set the clock by itself',d.ntp?(d.synced?'The clock is right':'Waiting for the time from the internet'):'The clock can slowly drift',on=>change('ntp',{on})))]}},
+ devices:{name:'External Devices',icon:'💾',c:'j5',info:'devices',note:()=>['USB drives'],draw(){const d=I.devices;if(!d)return wait();return[box('USB drives','Plug a drive into the server, then open it here. It shows up in Shared Folder as a drive you can share from. Eject it before you unplug it.',
+   ...(d.drives.length?d.drives.map(v=>row(v.label||v.disk,[v.disk,v.fs,size(v.size),v.at?v.at+' · '+size(v.free)+' free':''].filter(Boolean).join(' · '),tag(v.at?'Open':'Not open',v.at?'ok':''),acts(v.at?btn('Eject',()=>change('usb-eject',{path:v.path})):btn('Open',()=>change('usb-open',{path:v.path}),'go')))):[row('No USB drive is plugged in','It appears here a few seconds after you plug it in')])),
+  box('Other USB devices','',...d.other.map(x=>row(x,'')))]}},
+ shares:{name:'Shared Folder',icon:'📁',c:'i6',info:'shares',note:()=>['Folders for your PCs'],draw(){const d=I.shares;if(!d)return wait();const h=location.hostname,D=Object.keys(d.folders);return[
+  box('File Services','',flip(d.running,'File sharing with PCs','Windows file sharing (SMB)',on=>on?change('smb',{on}):ask('Turn file sharing off?','No PC can open these folders until you turn it on again. Backups from your PCs to the server stop too.','Turn off',()=>change('smb',{on}),true))),
+  box('Shared folders',`Open them on a PC with the name ${d.user} and your password. They only work at home, not over Tailscale.`,el('div','top',btn('Add a shared folder',()=>add(),'go'),btn('Change the password',()=>location.hash='security')),
+   ...d.shares.map(s=>row(s.name,`\\\\${h}\\${s.name} · ${size(s.free)} free${s.people.length?' · open on '+s.people.join(', '):''}`,s.there?null:tag('Drive missing','bad'),s.readonly?tag('Read only','warn'):null,Object.keys(s.access).length>1?tag(plural(Object.keys(s.access).length,'user')):null,
+    acts(btn('Copy address',()=>copy(`\\\\${h}\\${s.name}`)),btn(s.readonly?'Allow changes':'Make read only',()=>s.readonly?change('share-readonly',{name:s.name,readonly:false}):ask(`Make ${s.name} read only?`,'PCs can open the files, but not change, add or delete them.'+(s.drive?' PC backups to this drive stop working.':''),'Make read only',()=>change('share-readonly',{name:s.name,readonly:true}))),
+     btn('Stop sharing',()=>ask(`Stop sharing ${s.name}?`,'It disappears from your PCs. The files stay on the server.'+(s.drive?' PC backups to this drive stop working.':''),'Stop sharing',()=>change('share-remove',{name:s.name}),true))))))];
+  function add(){form('Add a shared folder','A new folder is made if it does not exist yet. '+(D.map(x=>d.folders[x].length?`On ${x} now: ${d.folders[x].join(', ')}.`:'').join(' ')),[['name','Name your PCs see','text'],['drive','Drive','select',D.map(x=>[x,x])],['folder','Folder on that drive','text'],['readonly','Read only','checkbox','PCs can open files, but not change them']],'Share it',v=>api('api/do',{action:'share-add',...v}))}}},
+ security:{name:'Security',icon:'🛡️',c:'i7',info:'security',note:()=>['Firewall and sign-ins'],draw(){const d=I.security;if(!d)return wait();const W={home:['Home network','ok'],any:['Any network','warn'],blocked:['Blocked','']};return[
+  box('Protection','',row('Firewall','Blocks every port that is not listed under Open doors',tag(d.firewall?'On':'Off',d.firewall?'ok':'bad'),d.firewall?null:acts(btn('Turn on',()=>change('firewall-on'),'go'))),row('Security updates','The system installs them by itself every night',tag(d.auto?'On':'Off',d.auto?'ok':'bad')),
+   flip(d.ssh_home,'SSH from home only',`Only ${d.network} and your Tailscale devices can try to sign in`,on=>change('ssh-home',{on}),!d.firewall),
+   flip(d.ssh_password,'SSH accepts passwords','Off is safer: then only the keys below work. The Terminal here always works.',on=>on?change('ssh-password',{on}):ask('Turn SSH passwords off?','PuTTY, RC and other programs that sign in to the server with a password stop working. Only devices with a key below can use SSH. The Terminal in this panel keeps working.','Turn off',()=>change('ssh-password',{on}),true))),
+  box('Password','One password for everything here: this panel, the shared folders, Files, Portainer, Docker Updates, Settings and SSH. The user name is admin.',el('div','top',btn('Change password',()=>form('New password','It changes everywhere at once and takes about half a minute. Other devices are signed out.',[['password','Current password','password','current-password'],['p1','New password (12 or more characters)','password'],['p2','Type it again','password']],'Change',v=>{twice(v);return api('api/password',{password:v.password,new:v.p1})}),'go'),btn('Sign out every device',()=>ask('Sign out every device?','This one too. Also devices that stay signed in for 30 days.','Sign out',async()=>{await act('signout-all');load()},true))),
+   ...d.panel.reduce((a,p)=>{const l=a.at(-1);l&&l.text===p.text?l.n++:a.push({...p,n:1});return a},[]).slice(0,5).map(p=>row(p.text.split(': ')[1].replace(/^./,c=>c.toUpperCase()),(p.text.startsWith('127.')?'the server itself':p.text.split(': ')[0])+' · '+when(p.at),p.n>1?el('span','dim',p.n+'×'):null,p.text.endsWith('wrong password')?tag('Refused','warn'):null))),
+  box('SSH sign-ins, last 7 days',d.failed?`${plural(d.failed,'failed try').replace('trys','tries')}, the last one ${when(d.failed_last)}.`:'No failed tries.',...d.signins.map(s=>row(s.how,`from ${s.from} · last ${when(s.at)}`,el('span','dim',s.n+'×')))),
+  box('Keys that can sign in',d.keys.length?'':'None',...d.keys.map(k=>row(k.name,`${k.user} · ${k.print}`))),
+  box('Open doors','What other devices can reach on the server. Your router decides what the internet can reach, and that is not visible from here.',...d.ports.map(p=>{const a=p.app&&S.apps.find(x=>x.containers.includes(p.name));return row(a?a.name:p.name,'Port '+p.port,tag(...W[p.who]))}))]}},
+ remote:{name:'External Access',icon:'🌐',c:'i8',info:'remote',note:()=>['Tailscale'],draw(){const d=I.remote;if(!d)return wait();if(!d.installed)return[box('Reach your server from anywhere','Tailscale is a free service that connects your own devices privately, without opening your router. It is not set up here yet.',el('ol','steps',el('li','','Make a free account at tailscale.com.'),el('li','','Open the Terminal here and type: curl -fsSL https://tailscale.com/install.sh | sh'),el('li','','Then type: sudo tailscale up'),el('li','','Open the web address it shows and approve this server. Put the Tailscale app on your phone and PC too.')),el('div','top',btn('Copy the first command',()=>copy('curl -fsSL https://tailscale.com/install.sh | sh')),btn('Copy the second',()=>copy('sudo tailscale up')),btn('Open the Terminal',()=>go('terminal'),'go')))];const left=d.expires?Math.floor((d.expires-Date.now()/1000)/86400):0;return[
+  box('Tailscale','Lets only your own devices reach the server from anywhere.',flip(d.on,d.on?'Connected':'Not connected ('+d.state+')','Off means you can only reach the server at home',on=>on?change('tailscale',{on}):ask('Turn Tailscale off?','You can\'t reach the server from outside until you turn it on again at home. If you are using Tailscale right now, this page stops working.','Turn off',()=>change('tailscale',{on}),true)),
+   d.on?row('Address away from home',d.name+' · '+d.ip,acts(btn('Copy address',()=>copy((S.secure&&Object.keys(S.secure).length?'https://':'http://')+d.name+'/')))):null,
+   d.expires?row('Sign-in ends '+new Date(d.expires*1000).toLocaleDateString([],{year:'numeric',month:'long',day:'numeric'}),'After that Tailscale asks for a new sign-in. To stop that: login.tailscale.com, Machines, this server, Disable key expiry.',tag(left+' days left',left<30?'bad':left<60?'warn':'ok')):d.on?row('Sign-in','Does not end',tag('OK','ok')):null,
+   row('Open to the whole internet','Tailscale can publish a page for everybody. The server does not need that.',tag(d.public?'Yes':'No',d.public?'bad':'ok'))),
+  d.on?box('Your apps, away from home','These addresses work on any device with Tailscale on.',...d.ports.filter(p=>p.app||p.port===9444).map(p=>{const l=S.links.find(x=>x.url.includes('{host}:'+p.port+'/')),a=S.apps.find(x=>x.containers.includes(p.name)),s=(S.secure||{})[p.port],u=s?`https://${d.name}:${s}/`:l?l.url.replace('{host}',d.name):`${[80,9443,9444].includes(p.port)?'https':'http'}://${d.name}${p.port===80?'':':'+p.port}/`;return row(a?a.name:p.name,u,acts(btn('Copy',()=>copy(u))))})):null,
+  box('Your Tailscale devices','',...d.devices.map(p=>row(p.name,[p.os,p.ip,p.online?'':p.seen?'last seen '+when(p.seen):''].filter(Boolean).join(' · '),tag(p.online?'Online':'Offline',p.online?'ok':''))))]}},
+ raid:{name:'RAID & Drives',icon:'🗄️',c:'k1',info:'raid',note(){const p=S.problems.find(p=>/^(raid|mismatch):/.test(p.key)),r=S.raids||[];if(p)return[p.title,1];const b=r.find(x=>/recover|resync/.test(x.action));return b?[`${b.name}: ${b.percent}% built`]:[r.length?plural(r.length,'RAID')+' working':'Protect your files']},
+  draw(){const d=I.raid;if(!d)return wait();const T=RTYPES,free=d.drives.filter(x=>!x.lock),busy=!!working();for(const i of R.pick)if(!free.some(x=>x.id===i))R.pick.delete(i);
+   const pick=free.filter(x=>R.pick.has(x.id)),t=T[R.kind],n=pick.length,ok=n>=t.min&&n<=t.max,small=Math.min(...pick.map(x=>x.size));
+   const bay=(x,o={})=>{const on=R.pick.has(x.id),b=el('button','bay'+(on?' on':'')+(o.gone||x.faulty||x.passed===false?' bad':x.warn?' warn':x.lock?' lock':''),art(x.ssd,o.gone||x.faulty||x.passed===false?'#ff6b6b':x.warn?'#ffb84d':x.state==='free'&&x.about==='Empty'?'#9db4d6':'#4ade80'),
+     el('span','t',el('b','',x.name),el('small','',[x.port?'SATA '+x.port:'',x.ssd?'SSD':'Hard drive',x.temp!=null?x.temp+'°C':'',x.hours>876?(x.hours/8766).toFixed(1)+' years of use':''].filter(Boolean).join(' · ')),el('small','',o.gone?`Missing from ${o.gone}. Serial number ${x.id}`:x.warn||(x.about+(x.folders&&x.folders.length?': '+x.folders.slice(0,4).join(', ')+(x.folders.length>4?'...':''):'')))),
+     o.gone?tag('Missing','bad'):x.faulty?tag('Failed','bad'):x.raid?tag(d.arrays.find(a=>a.uuid===x.raid)?.name||'RAID','run'):on?tag('Picked ✓','ok'):x.lock?tag('🔒 Protected'):x.warn?tag('Check it','warn'):tag('Can be used'));
+     b.type='button';b.id='bay-'+(x.id||x.kname);if(!x.lock&&!o.gone)b.setAttribute('aria-pressed',on);b.onclick=()=>{if(o.gone)return toast(`Look for serial number ${x.id} on the label of the drive.`);if(x.lock)return toast(`${x.name}: ${x.lock}.`);on?R.pick.delete(x.id):R.pick.add(x.id);draw()};return b};
+   const gone=d.arrays.flatMap(a=>a.gone.map(g=>bay(g,{gone:a.name})));
+   const tower=el('section','box tower',el('h2','','Inside the server'),el('p','dim','Pick the drives you want to use. Protected drives can\'t be erased here.'),el('div','bays',...d.drives.filter(x=>x.size>5e8).map(x=>bay(x)),...gone),el('p','dim add','To add a drive: shut the server down, connect it inside, and start it again. It appears here.'));
+   const kinds=el('div','kinds',...Object.entries(T).map(([k,v])=>{const b=el('button','kind'+(R.kind===k?' on':''),el('b','',v.name),el('small','',v.about));b.type='button';b.id='kind-'+k;b.setAttribute('aria-pressed',R.kind===k);b.onclick=()=>{R.kind=k;draw()};return b}));
+   const make=btn('Review',()=>review(pick,t,d),'go');make.disabled=!ok||busy;
+   const build=box('Set up drives','',kinds,el('div','result',el('div','',el('small','',ok?'Space you get':'Not ready yet'),el('b','',ok?size(small*t.room(n)):t.min===t.max?'Pick 1 drive':`Pick ${t.min} or more drives`),el('small','',ok?t.safe(n):n?`${plural(n,'drive')} picked`:'Click them in the picture')),make));
+   return[...d.lost.map(l=>box('⚠️ '+l.name+' is not running','Drives in it: '+l.drives.join(', ')+'. Shut the server down, check their cables and start it again. Their files are not erased.',el('div','top',btn('Take it off the list',()=>ask(`Forget ${l.name}?`,'Only do this if you don\'t need its files any more. Its drives can then be erased and used again.','Forget',()=>change('raid-forget',{uuid:l.uuid}),true))))),
+    ...d.arrays.map(a=>raidbox(a,d,free,busy)),el('div','two',tower,build),
+    ...(d.kept.length?[box('Files kept from erased drives','A second copy, from before the drives were erased. Delete it once you have seen that your files are fine.',...d.kept.map(k=>row(k.from.join(', ')||k.id,`${size(k.size)} on ${k.drive}${k.to?', now also on '+k.to:''}`,acts(btn('Delete',()=>ask('Delete this copy?',`Your files stay on ${k.to}.`,'Delete',()=>change('raid-drop-kept',{id:k.id,drive:k.drive}),true))))))]:[]),
+    box('Good to know','RAID keeps you going when a drive breaks. It is not a backup: a file you delete is gone from every drive in it. The nightly backups keep running next to it.'),history()]}},
+ terminal:{name:'Terminal',icon:'⌨️',c:'i9',note:()=>['Command prompt'],draw:()=>[]}});
+// RAID page: what is picked, the types, and a small picture of a drive
+const R={pick:new Set(),kind:'mirror'};
+const RTYPES={mirror:{name:'🪞 Mirror',about:'The same files on every drive. Best for two drives.',min:2,max:8,room:n=>1,safe:n=>`Your files survive ${n>2?n-1+' broken drives':'a broken drive'}`},parity:{name:'🧩 Striped with parity',about:'More space from three or more drives. One can break.',min:3,max:8,room:n=>n-1,safe:()=>'Your files survive a broken drive'},stripe:{name:'⚡ Joined for space',about:'All the space, no protection.',min:2,max:8,room:n=>n,safe:()=>'One broken drive loses everything'},single:{name:'💽 Separate drive',about:'One drive by itself, without RAID.',min:1,max:1,room:()=>1,safe:()=>'No protection if it breaks'}};
+function art(ssd,light){const N='http://www.w3.org/2000/svg',s=document.createElementNS(N,'svg');s.setAttribute('viewBox','0 0 64 46');s.setAttribute('aria-hidden','true');const p=(t,a)=>{const e=document.createElementNS(N,t);for(const k in a)e.setAttribute(k,a[k]);s.append(e)};
+ p('rect',{x:1,y:1,width:62,height:44,rx:5,fill:'#26364f',stroke:'#6f86a8'});if(ssd){p('rect',{x:9,y:9,width:36,height:28,rx:3,fill:'#1b2740',stroke:'#4c6289'});for(const x of[13,29])p('rect',{x,y:14,width:12,height:18,rx:1.5,fill:'#3f5680'})}else{p('circle',{cx:27,cy:23,r:18,fill:'#b9c7da',stroke:'#e4ecf7'});p('circle',{cx:27,cy:23,r:11,fill:'none',stroke:'#93a5bf'});p('circle',{cx:27,cy:23,r:5,fill:'#4c6289'});p('path',{d:'M53 38 L34 21',stroke:'#e9f0fa','stroke-width':3.5,'stroke-linecap':'round'});p('circle',{cx:53,cy:38,r:4,fill:'#93a5bf'})}
+ p('circle',{cx:56,cy:8,r:3.6,fill:light});return s}
+const PASS=['password','Control Panel password','password','current-password'];
+const typed=x=>`Type "${x.name}" to erase it`;
+function review(pick,t,d){const files=pick.filter(x=>x.files),warn=pick.filter(x=>x.warn),n=pick.length,big=pick.filter(x=>x.size>Math.min(...pick.map(y=>y.size))*1.1);
+ let name=({mirror:'Mirror',parity:'Protected',stripe:'Joined',single:'Drive'})[R.kind],i=2;const base=name;if(d.starter)name='Storage';else while(d.taken.some(x=>x.toLowerCase()===name.toLowerCase()))name=base+i++;
+ const note=el('div','',el('p','',`${t.name}: ${pick.map(x=>x.name).join(' + ')}. You get ${size(Math.min(...pick.map(x=>x.size))*t.room(n))}. ${t.safe(n)}.`),...warn.map(x=>el('p','alert',`⚠️ ${x.name}: ${x.warn}. Fix that first, or it may drop out.`)),...(big.length&&n>1?[el('p','alert',`⚠️ Only part of ${big.map(x=>x.name).join(', ')} is used, because every drive counts as big as the smallest.`)]:[]),el('p','',`Everything on ${n>1?'these drives':'this drive'} is erased.${pick.some(x=>x.at)?` Shared folders on ${pick.filter(x=>x.at).map(x=>x.at.split('/').pop()).join(' and ')} go away, and a new one with the name below takes their place.`:''}${d.starter?' Keep the name Storage to make this your main storage: the files you have in Storage now move onto it.':''} The Files app and the shared folders are away for a moment.`));
+ form('Set up '+plural(n,'drive'),note,[['name','Name of the new drive (letters, numbers and -)','text'],...(files.length?[['keep',`Keep the files (${size(files.reduce((a,x)=>a+x.used,0))})`,'checkbox','Copied to another drive first, compared, and put back']]:[]),...pick.map((x,i)=>['t'+i,typed(x),'text']),PASS],'Erase and build',
+  v=>api('api/do',{action:'raid-build',kind:R.kind,name:v.name,keep:!!v.keep,drives:pick.map(x=>x.id),typed:pick.map((x,i)=>v['t'+i]),password:v.password}).then(r=>{R.pick.clear();load();return r}));
+ $('#f-name').value=name;if($('#f-keep'))$('#f-keep').checked=true}
+function raidbox(a,d,free,busy){const drop=()=>off(btn('Remove',()=>a.lock?toast(`${a.name} can't be removed. ${a.lock}.`,true):form('Remove '+a.name,el('div','',el('p','alert',`Every file on ${a.name} is erased${a.at?', and its shared folder goes away':''}. This can't be undone.`)),[['t',`Type "${a.name}" to erase it`,'text'],PASS],'Erase and remove',v=>api('api/do',{action:'raid-remove',uuid:a.uuid,typed:v.t,password:v.password}).then(r=>{load();return r}))));
+ if(!a.at)return box('📦 '+a.name,`Found on ${a.drives.join(', ')}, from an earlier setup or another PC. It isn't used here. Remove it to use ${a.drives.length>1?'these drives':'this drive'} again.`,row(size(a.size),'Not opened, so its files are not checked'),el('div','top',drop()));
+const building=/recover|resync/.test(a.action),checking=/check|repair/.test(a.action),spare=free.filter(x=>!x.files),L={raid1:'Mirror',raid5:'Striped with parity',raid0:'Joined for space'},dead=a.level==='raid0'&&a.missing;
+ const state=dead?tag('Broken','bad'):a.missing?tag('A drive is missing','bad'):building?tag(`Building, ${a.percent}%`,'run'):checking?tag(`Checking, ${a.percent}%`,'run'):a.check&&a.check.mismatch?tag('Differences found','warn'):tag(a.level==='raid0'?'Working, no protection':'Protected','ok');
+ const bar=()=>{const p=el('progress');p.max=100;p.value=a.percent;p.setAttribute('aria-label','Progress');return p};
+ const replace=()=>form('Replace the missing drive in '+a.name,el('div','',el('p','','The new drive is erased, then filled with your files. Keep using them meanwhile.')),[['drive','New drive','select',spare.map(x=>[x.id,`${x.name} · SATA ${x.port} · ${x.about}`])],['t','Type the name of that drive to erase it, such as '+spare[0].name,'text'],PASS],'Erase and add',v=>api('api/do',{action:'raid-replace',uuid:a.uuid,drives:[v.drive],typed:[v.t],password:v.password}).then(r=>{load();return r}));
+ const steps=el('ol','steps',el('li','',`Shut the server down under Hardware & Power.`),el('li','',a.gone.length?`Take out ${a.gone.map(g=>`${g.name} (serial number ${g.id}${g.port?', it was on SATA '+g.port:''})`).join(' and ')}. If it is only a loose cable, fix that instead.`:a.bad.length?`Take out ${a.bad.join(' and ')}.`:'Take out the broken drive.'),el('li','','Connect a new drive that is at least as big, and start the server.'),el('li','','Come back here and choose Replace.'));
+ return box((a.missing?'🔴 ':'🟢 ')+a.name,`${L[a.level]||a.level} of ${a.wanted} drives: ${[...a.drives,...a.gone.map(g=>g.name+' (missing)')].join(', ')}`,
+  row(a.open?`${size(a.free)} free of ${size(a.total)}`:size(a.size),a.at,state),
+  building||checking?el('div','prog',bar(),el('small','dim',(building?'Your files work already. Protection is complete when this is done':'Comparing the drives')+(a.left>90?`, about ${span(a.left)} left.`:'.'))):null,
+  a.missing&&!dead?el('div','help',el('b','','One drive is missing. Your files still work, but fix this soon.'),steps):dead?el('p','alert','This type has no protection. If only a cable came loose, shut down, fix it and start again. Otherwise its files are lost.'):null,
+  a.check&&a.check.mismatch?el('p','alert','The last check found places where the drives differ. Repair makes them the same again, but can\'t tell which one was right. Look at your files afterwards.'):null,
+  el('div','top',...a.back.map(b=>off(btn('Put '+b.name+' back',()=>change('raid-putback',{uuid:a.uuid,drive:b.id}),'go'))),a.missing&&!dead?(()=>{const b=off(btn('Replace',replace,a.back.length?'':'go'));if(!spare.length){b.disabled=true;b.title='No empty drive is connected'}return b})():null,
+   a.level!=='raid0'&&!a.missing&&!building&&!checking?(a.check&&a.check.mismatch?btn('Repair',()=>change('raid-check',{uuid:a.uuid,repair:true}),'go'):btn('Check now',()=>change('raid-check',{uuid:a.uuid}))):null,
+   drop()),
+  a.level!=='raid0'?el('p','dim',`${a.check?`Last check ${when(a.check.at)}: ${a.check.mismatch?'differences found':'all the same'}. `:''}${d.next_check?`Next check by itself: ${when(d.next_check)}.`:'It is checked by itself every month.'}`):null)}
+// the same groups as a Synology control panel; the words help the search
+const GROUPS=[['File Sharing',{shares:'file services smb windows drive folder',users:'people password access rights family'}],['Connectivity',{remote:'tailscale away phone internet',network:'ip address router dns speed test',security:'firewall ssh password ports sign-in keys',terminal:'command prompt ssh shell'}],['System',{center:'about model processor memory version service tag bios',region:'time zone clock date',alerts:'phone messages quiet hours ntfy',power:'temperature drives restart shut down reboot health',raid:'storage manager mirror disk hard drive replace failed protection erase format',devices:'usb drive stick eject external',updates:'backup ubuntu upgrade restore'}],['Services',{apps:'docker stop start log container',tasks:'schedule nightly jobs backup run now'}]];
+const match=(k,w,q)=>(VIEWS[k].name+' '+w).toLowerCase().includes(q.trim().toLowerCase());
+const go=k=>k==='terminal'?location.href='terminal':location.hash=k;
+const found=q=>GROUPS.map(([g,l])=>[g,Object.entries(l).filter(([k,w])=>match(k,w,q)).map(x=>x[0])]).filter(x=>x[1].length);
+let sideKey;function side(cur){if(sideKey===cur)return;sideKey=cur;const f=el('input');f.type='search';f.placeholder='🔍 Search';f.setAttribute('aria-label','Search');f.autocomplete='off';const l=el('div');const fill=()=>l.replaceChildren(...found(f.value).map(([g,ks])=>el('div','',el('h3','',g),...ks.map(k=>{const a=el('a','',el('span','ico '+VIEWS[k].c,VIEWS[k].icon),VIEWS[k].name);a.href=k==='terminal'?'terminal':'#'+k;if(k===cur)a.setAttribute('aria-current','page');return a}))));f.oninput=fill;f.onkeydown=e=>{if(e.key==='Enter'){const x=found(f.value)[0];if(x)go(x[1][0])}};fill();$('#side').replaceChildren(f,l)}
+$('#find').oninput=()=>draw();$('#find').onkeydown=e=>{if(e.key==='Enter'){const x=found($('#find').value)[0];if(x)go(x[1][0])}};
+const list=rows=>{const d=el('dl');for(const[k,v]of rows)if(v)d.append(el('dt','',k),el('dd','',v));return d};
+const nice=t=>{const[h,m]=t.split(':').map(Number);return(h%12||12)+(m?':'+String(m).padStart(2,'0'):'')+(h<12?' AM':' PM')};
+const drivebad=d=>!d.online||d.passed===false||d.readonly||S.problems.some(p=>p.key.endsWith(':'+d.name));
+function pick(a){const v=[box(a.name+' logs','This app has several parts.',...a.containers.map(c=>row(c,'',acts(btn('Log',()=>log(c,'app',c))))),el('div','top',btn('Done',()=>{last='';draw()})))];last='hold';$('#view').replaceChildren(...v);scrollTo(0,0)}
+function history(){const t=S.tasks.filter(x=>x.end);return t.length?box('What you did here','',...t.slice(0,5).map(x=>row(x.title,when(x.end),tag(x.ok?'Done':'Failed',x.ok?'ok':'bad'),acts(btn('Log',()=>log(x.title,'task',x.id)))))):null}
+async function power(what){if(!await act(what))return;clearTimeout(timer);gone=true;const up=S.machine.uptime;$('#view').replaceChildren(box(what==='reboot'?'🔁 Restarting...':'⏻ Shutting down','',el('p','dim',what==='reboot'?'This page comes back by itself in about 3 minutes. You have to sign in again.':'Press the power button on the server when you want it back.')));$('#back').hidden=true;
+ if(what==='reboot'){let down=false;const w=setInterval(async()=>{try{await fetch('api/state',{signal:AbortSignal.timeout(4000)});if(down){clearInterval(w);location.reload()}}catch(e){down=true}},5000)}}
+function draw(){if(!S||gone)return;const v=VIEWS[location.hash.slice(1)],w=working();$('#title').textContent=v?`${v.icon} ${v.name}`:'🎛️ Control Panel';$('#back').hidden=!v;$('#find').hidden=!!v;$('#cols').className=v?'in':'';if(v)side(location.hash.slice(1));else if(!v)sideKey='';
+ const b=$('#busy');b.hidden=!w;if(w)b.replaceChildren(el('i','spin'),el('b','',w.title+'...'),btn('Show log',()=>log(w.title,'task',w.id)));
+ if(v){const f=document.activeElement?.id;$('#view').replaceChildren(...v.draw().filter(Boolean));if(f&&$('#'+CSS.escape(f)))$('#'+CSS.escape(f)).focus()}
+ else{const g=found($('#find').value);$('#view').replaceChildren(...(g.length?g.flatMap(([n,ks])=>[el('h3','',n),el('div','grid',...ks.map(k=>{const v=VIEWS[k],[n,bad]=v.note(),t=el('button','tile',el('span','ico '+v.c,v.icon),el('b','',v.name),el('span',bad?'alert':'',n));t.onclick=()=>go(k);return t}))]):[box('Nothing found','Try another word, like "backup" or "password".')]))}}
+async function load(){if(gone)return;clearTimeout(timer);const my=++sent;try{const d=await api('api/state');if(my!==sent)return;const was=S&&working();S=d;$('#login').hidden=$('#first').hidden=true;$('#c0').value='';$('#panel').hidden=false;if(location.hash==='#terminal')return location.replace('terminal');info();
+  if(was){const t=S.tasks.find(x=>x.id===was.id);if(t&&t.end)toast(t.title+(t.ok?': done':' failed. The log says why.'),!t.ok)}
+  const typing=document.activeElement?.type==='time';const {now,health_age,...rest}=S,key=JSON.stringify(rest);if(key!==last&&last!=='hold'&&!typing){last=key;draw()}}
+ catch(e){if(e.quiet)return;if(my===sent)toast('The server is not answering. Trying again...',true)}
+ clearTimeout(timer);timer=setTimeout(load,document.hidden?20000:S&&working()?2000:5000)}
+$('#lf').onsubmit=async e=>{e.preventDefault();const b=$('#lf button');b.disabled=true;$('#err').textContent='';try{await api('api/login',{user:$('#un').value,password:$('#pw').value,keep:$('#keep').checked});$('#c0').value=$('#pw').value;$('#pw').value='';if(location.hash==='#terminal')return location.replace('terminal');touched=Date.now();gone=false;await load()}catch(x){$('#err').textContent=x.text||'The server is not answering.';$('#pw').select()}b.disabled=false};
+$('#cf').onsubmit=async e=>{e.preventDefault();const b=$('#cf button'),E=$('#cerr');if($('#c1').value!==$('#c2').value){E.textContent='The two new passwords are not the same.';return}
+ b.disabled=true;b.textContent='Changing it everywhere...';E.textContent='';try{const d=await api('api/password',{password:$('#c0').value,new:$('#c1').value});for(const i of['#c0','#c1','#c2'])$(i).value='';$('#first').hidden=true;await load();toast(d.text,/still use/.test(d.text))}catch(x){if(!x.quiet)E.textContent=x.text||'The server is not answering.'}b.disabled=false;b.textContent='Change it'};
+$('#out').onclick=async()=>{try{await api('api/logout',{})}catch(e){}signedOut(true)};
+$('#back').onclick=()=>location.hash='';$('#wall').onerror=()=>$('#wall').remove();$('#home').href=(location.hostname.endsWith('.ts.net')?'https://':'http://')+location.hostname+'/';
+addEventListener('hashchange',()=>{$('#find').value='';last='';if(S){last='x';draw();info(true)}scrollTo(0,0)});
+for(const e of['pointerdown','keydown','scroll'])addEventListener(e,()=>touched=Date.now(),{passive:true});
+load();
+</script>
+</body>
+</html>

@@ -1,0 +1,69 @@
+# 🛠️ REGTeches NAS
+
+Turns a fresh Ubuntu or Debian server into a NAS you run from your browser. By **Ronald Goodchild**, REGTeches.
+
+![Home screen](docs/home.jpg)
+
+## What you get
+
+- 🏠 **Home screen** with your apps, storage, live usage and an internet speed test
+- 🎛️ **Control Panel**: shared folders, users, network, security, alerts, updates, backups, power and a terminal
+- 🗄️ **RAID page** with a picture of your drives: mirror, parity, joined, or one drive by itself
+- 📁 **Files**, a file manager in your browser, and shared folders for Windows, Mac and Linux
+- 🛍️ **App Store** with more than 600 apps. Nothing extra is installed until you pick it
+- 🔔 **Alerts on your phone**, 🐳 **Portainer**, and a check for app updates
+
+## What you need
+
+- A **fresh** server (or virtual machine) with **Ubuntu 24.04 or newer**, or **Debian 12 or newer**, with an Intel or AMD processor
+- 2 GB of memory (4 GB is better) and 10 GB of free space on the system drive
+- A home network behind a router. **Don't put this on a server with a public internet address**: the home screen has no sign-in, and anyone who can open it can install apps. The installer refuses to run there
+
+## Install
+
+On the server, type:
+
+```bash
+wget https://raw.githubusercontent.com/ronaldgoodchild/regteches-nas/main/install.sh
+sudo bash install.sh
+```
+
+No `wget`? Use `curl -fsSLO` with the same address.
+
+It asks for a starting password and your time zone, then works by itself for a few minutes. If you press Enter at the password question, it makes one and shows it at the end.
+
+## First steps
+
+1. Open `http://your-server-address` in your browser.
+2. Open the **Control Panel** and sign in. The user name is always **admin**. Your browser warns about the certificate because the server made it itself: choose Advanced, Continue.
+3. **Choose your own password.** Nothing else in the panel works until you do. It becomes the password for everything: the panel, shared folders, Files, Portainer, Docker Updates, Settings and SSH.
+4. Open **RAID & Drives** and set up your drives. Keep the name **Storage** to make it your main storage: files you already have in Storage move along.
+5. On a Windows PC, type `\\your-server-address\Storage` in File Explorer.
+
+![RAID page](docs/raid.jpg)
+
+## In the terminal
+
+| Command | What it does |
+|---|---|
+| `sudo regnas-menu` | A menu: change the password, check everything, back up, put a backup back, restart |
+| `sudo regnas-password` | Sets a new password everywhere, also when you forgot the old one (Portainer needs the old one) |
+| `sudo regnas-backup` | Saves the settings now. It also runs every night at 3 and keeps 14 days |
+| `sudo regnas-restore` | Puts a settings backup back |
+
+Run `install.sh` again to update. Your files, apps, drives and password stay.
+
+## Good to know
+
+- RAID is not a backup. Keep a second copy of files you can't lose on another drive or computer.
+- The settings backup is saved on Storage. It does not contain your own files.
+- Until you set up a drive, Storage is a folder on the system drive.
+- The speed test uses up to 190 MB each time. It runs every hour while the home screen is open and every 12 hours otherwise. Change `speed_minutes` in `/opt/stacks/home/apps.json`.
+- Alerts are sent through ntfy on your own server. For fast delivery on iPhone, ntfy.sh gets a message number and a scrambled topic name, never the text.
+- Community apps in the store come from public lists. Apps marked **Tested** were installed and checked; the others were not.
+
+## Licence
+
+MIT, see `LICENSE`. It installs other people's software, each with its own licence: Docker, Samba, Cockpit, [FileBrowser Quantum](https://github.com/gtsteffaniak/filebrowser), [ntfy](https://ntfy.sh), [Portainer CE](https://www.portainer.io), [What's Up Docker](https://github.com/getwud/wud). Included here: [xterm.js](https://xtermjs.org) (MIT). The app list is built from [Lissy93/portainer-templates](https://github.com/Lissy93/portainer-templates) (MIT) and [LinuxServer.io](https://www.linuxserver.io). App names and icons belong to their owners.
+
+It comes without any warranty. It erases drives when you tell it to, so read what the page asks before you type a drive's name.

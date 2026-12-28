@@ -1,0 +1,21 @@
+[Unit]
+Description=REGTeches Control Panel
+After=network-online.target docker.service
+Wants=network-online.target
+[Service]
+ExecStart=/usr/local/sbin/regnas-control
+Restart=always
+RestartSec=5
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+StateDirectory=regnas-control
+ConfigurationDirectory=regnas-control
+ConfigurationDirectoryMode=0700
+ReadWritePaths=/etc/regnas-control
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>App Store</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{font-family:Inter,"Segoe UI Variable","Segoe UI",system-ui,sans-serif;color:#fff;background:#0c1f3f linear-gradient(#17427f,#0c1f3f 520px) no-repeat;min-height:100vh}
+a{color:inherit;text-decoration:none}
+button{font:inherit;color:inherit;border:0;cursor:pointer}
+:focus-visible{outline:3px solid #7cc0ff;outline-offset:3px}
+main{max-width:1120px;margin:auto;padding:26px 20px 60px}
+.back{display:inline-block;padding:7px 14px;border-radius:14px;background:rgba(255,255,255,.12);font-size:14px}
+.back:hover{background:rgba(255,255,255,.22)}
+h1{font-size:clamp(30px,5vw,44px);letter-spacing:-.02em;margin:22px 0 6px}
+h1 small{font-size:.5em;font-weight:600;color:#c8d9f0;letter-spacing:0}
+.sub{color:#c8d9f0;line-height:1.5;max-width:66ch}
+.tools{display:flex;flex-wrap:wrap;gap:9px;margin:22px 0}
+.tools button{padding:8px 15px;border-radius:18px;background:rgba(255,255,255,.1);font-size:14px}
+.tools button[aria-pressed=true]{background:#fff;color:#0c2b57;font-weight:600}
+.tools input{flex:1 1 200px;padding:9px 15px;border-radius:18px;border:1px solid rgba(255,255,255,.22);background:rgba(8,20,44,.5);color:#fff;font:inherit;font-size:14px}
+.tools input::placeholder{color:#b9cbe4}
+#list{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:15px}
+.app{display:grid;grid-template-columns:60px 1fr;gap:4px 14px;padding:17px;border-radius:22px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.12)}
+.ico{width:60px;height:60px;border-radius:15px;background:#fff;display:grid;place-items:center;font-size:32px;grid-row:span 2}
+.ico img{width:42px;height:42px;object-fit:contain}
+.app h2{font-size:17px;align-self:end}
+.cat{font-size:13px;color:#b9cbe4}
+.about,.note{grid-column:1/-1;font-size:14px;line-height:1.5;margin-top:7px}
+.note{color:#ffe0a3;font-size:13px}
+.about,.note{overflow-wrap:anywhere;min-width:0}
+.app{min-width:0}
+.act{grid-column:1/-1;margin-top:auto;padding-top:11px;display:flex;justify-content:space-between;align-items:center;font-size:13px;color:#8ff0bb}
+.btn{padding:8px 20px;border-radius:17px;background:#2f7ff0;color:#fff;font-weight:600;font-size:14px;margin-left:auto}
+.btn:hover{background:#4b93fa}
+.rem{margin-left:auto;margin-right:8px;padding:8px 14px;border-radius:17px;background:rgba(255,255,255,.12);font-size:13px;color:#fff}.rem:hover{background:rgba(255,120,120,.35)}.rem+.btn{margin-left:0}
+.btn.open{background:#fff;color:#0c2b57}
+.tag{display:inline-block;padding:1px 9px;border-radius:9px;background:rgba(255,255,255,.15);font-size:12px;font-weight:600}
+.tag.ok{background:#1f7a4d}
+.warn{grid-column:1/-1;margin-top:7px;font-size:13px;color:#ffc2c2}
+#more{display:none;margin:22px auto 0;padding:11px 26px;border-radius:18px;background:rgba(255,255,255,.14)}
+#empty{display:none;padding:30px 0}
+.how{margin:20px 0 0;padding:14px 18px;border-radius:16px;background:rgba(8,20,44,.45);font-size:14px;line-height:1.65;max-width:78ch}
+.how ol{padding-left:20px}
+.bar{grid-column:1/-1;height:6px;border-radius:3px;background:rgba(255,255,255,.16);overflow:hidden;margin-top:11px}
+.bar i{display:block;height:100%;width:100%;background:#58a6ff;transition:width .6s}
+.bar.wait i{width:35%;animation:go 1.4s ease-in-out infinite alternate}
+@keyframes go{to{transform:translateX(185%)}}
+@media(prefers-reduced-motion:reduce){.bar.wait i{animation:none;width:100%;opacity:.5}}
+.btn:disabled{background:rgba(255,255,255,.16);cursor:default}
+.fail{grid-column:1/-1;margin-top:9px;font-size:13px;line-height:1.5;color:#ffc2c2;overflow-wrap:anywhere}
+.fail.ok{color:#8ff0bb}
+dialog{margin:auto;width:min(560px,calc(100vw - 24px));max-height:88vh;border:1px solid rgba(255,255,255,.2);border-radius:22px;padding:22px;background:#12305e;color:#fff;overflow:auto}
+dialog::backdrop{background:rgba(4,12,28,.7)}
+dialog h2{margin-bottom:6px}
+dialog label{display:block;margin-top:15px;font-weight:600;font-size:14px;overflow-wrap:anywhere}
+dialog .hint{font-size:13px;line-height:1.45;color:#c8d9f0;margin-top:3px;overflow-wrap:anywhere}
+.row{display:flex;gap:8px;margin-top:6px}
+.row input,.row select{flex:1;min-width:0;padding:9px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.28);background:#0b2146;color:#fff;font:inherit;font-size:14px}
+.row button,.cancel{padding:8px 14px;border-radius:12px;background:rgba(255,255,255,.15);font-size:13px}
+dialog summary{margin-top:18px;cursor:pointer;color:#c8d9f0;font-size:14px}
+.end{display:flex;justify-content:flex-end;gap:10px;margin-top:22px}.end .btn{margin:0}
+footer{margin-top:34px;font-size:12px;color:#b9cbe4}
+</style>
+</head>
+<body>
+<main>
+  <a class="back" href="./">← Home</a>
+  <h1>App Store <small id="on"></small></h1>
+  <p class="sub"><span id="count"></span> <b class="tag ok">Tested</b> apps were installed and checked by the maker of this program. <b class="tag">Community</b> apps come from public lists run by volunteers: the download was checked, but the app itself was not tried. Once an app is running, its icon appears on your home screen by itself.</p>
+  <div class="how"><ol><li>Click <b>Install</b>. If the app needs a password or a setting, a short form asks for it.</li><li>Watch the progress on the app's card. The first download can take a few minutes, and you can leave this page.</li><li>The button changes to <b>Open</b> when the app is ready. If an install fails, the card says why and everything it added is cleaned up.</li><li><b>Remove</b> takes an app off but keeps its data. <b>Put back</b> brings it back just as it was.</li></ol></div>
+  <div class="tools" id="tools"><input type="search" placeholder="Search apps" aria-label="Search apps"></div>
+  <section id="list" aria-label="Apps"></section>
+  <p id="empty">No app matches that search.</p>
+  <button id="more">Show more</button>
+  <dialog id="ask" aria-labelledby="askt"></dialog>
+  <footer>REGTeches · Ronald Goodchild</footer>
+</main>
+<script>
+const $=s=>document.querySelector(s),el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.textContent=h;return e};
+const STEP=60;let apps=[],env=1,cat='All',up={},jobs={},saved=[],limit=STEP;
+const q=$('#tools input');
+const match=a=>{const t=q.value.trim().toLowerCase();return(cat==='All'||(cat==='Installed'?up[a.name]||saved.includes(a.name):cat==='Tested'?a.tested:a.category===cat))&&t.split(/\s+/).every(w=>a.text.includes(w))};
+function card(a){const d=a.card=el('article','app'),i=el('div','ico');const letter=()=>{i.textContent=a.emoji||a.title[0].toUpperCase();if(!a.emoji)i.style.color='#17427f'};
+ if(a.icon){const m=el('img');m.loading='lazy';m.alt='';m.onerror=letter;m.src='icons/'+a.icon;i.append(m)}else letter();
+ const c=el('div','cat',a.category+' ');c.append(el('span','tag'+(a.tested?' ok':''),a.tested?'Tested':'Community'));d.append(i,el('h2','',a.title),c,el('p','about',a.about));
+ if(a.risky)d.append(el('p','warn','⚠️ Gets full control of this server. Install only if you trust it.'));if(a.note)d.append(el('p','note',a.note));
+ const act=el('div','act');a.state=el('span');a.msg=el('p','fail');a.msg.setAttribute('role','status');a.bar=el('div','bar');a.bar.append(el('i'));a.bar.hidden=a.msg.hidden=true;act.append(a.state);a.act=act;d.append(a.msg,a.bar,act);return d}
+// Browsers trust the server's certificate only at its Tailscale name. When this device can reach that name, secure links use it.
+let safe='';const secure=()=>safe||location.hostname;
+async function checkName(name){if(!name||name===location.hostname)return;let ok='';try{await fetch(`https://${name}:9444/ping`,{mode:'no-cors',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(4000)});ok=name}catch(e){}
+ if(ok!==safe){const old=secure();safe=ok;for(const a of document.querySelectorAll('a[href^="https://"]')){const u=new URL(a.href);if(u.hostname===old&&['9443','9444','9090'].includes(u.port)){u.hostname=secure();a.href=u.href}}}}
+const watchName=name=>{checkName(name);setInterval(()=>{if(!document.hidden)checkName(name)},60000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkName(name)})};
+let trusted='',ports={},direct=[];
+const web=r=>{const s=!r.https&&ports[r.port];return s&&trusted&&secure()===trusted&&(!direct.includes(r.port)||location.hostname===trusted)?`https://${trusted}:${s}/`:`${r.https?'https':'http'}://${location.hostname}:${r.port}/`};
+const portainer=(a,p)=>`https://${secure()}:9443/#!/${env}/docker/${p}`;
+function button(a,text,go,cls){let b;if(typeof go==='string'){b=el('a','btn '+(cls||''),text);b.target='_blank';b.rel='noopener';b.href=go}else{b=el('button','btn '+(cls||''),text);if(go)b.onclick=go;else b.disabled=true}
+ b.setAttribute('aria-label',text+' '+a.title);if(a.btn)a.btn.remove();a.btn=b;a.act.append(b)}
+function paint(a){const r=up[a.name],j=jobs[a.name]||{},busy=j.state==='working',mine=saved.includes(a.name),key=JSON.stringify([busy,mine,j.state,j.text,r&&[r.web,r.port&&web(r)]]);
+ if(busy&&j.percent!=null){a.bar.className='bar';a.bar.firstChild.style.width=j.percent+'%'}else{a.bar.className='bar wait';a.bar.firstChild.style.width=''}
+ if(a.key===key){if(busy)a.state.textContent=j.text+(j.percent!=null?` ${j.percent}%`:'');return}a.key=key;a.bar.hidden=!busy;a.msg.hidden=true;if(a.rem){a.rem.remove();a.rem=null}
+ if(busy){button(a,/^Removing/.test(j.text)?'Removing':'Installing',null);a.state.textContent=j.text+(j.percent!=null?` ${j.percent}%`:'');return}
+ if(r){if(r.web)button(a,'Open',web(r),'open');else button(a,'Details',portainer(a,'containers'),'open');a.state.textContent=r.web?'● Running':'● Installed, no web page yet';
+  if(mine){a.rem=el('button','rem','Remove');a.rem.setAttribute('aria-label','Remove '+a.title);a.rem.onclick=()=>removeApp(a);a.act.insertBefore(a.rem,a.btn)}if(j.state==='failed')oops(a,j.text);
+  if(j.state==='done'&&(j.warn||/Moved/.test(j.text))){a.msg.className=j.warn?'fail':'fail ok';a.msg.textContent=j.text;a.msg.hidden=false}return}
+ a.state.textContent='';if(a.portainer){button(a,'Use Portainer',portainer(a,`templates?template=${a.id}`));a.state.textContent='Sign in to Portainer first';return}
+ if(j.state==='failed'){a.msg.className='fail';a.msg.textContent=j.text;a.msg.hidden=false}
+ if(mine){button(a,'Put back',async()=>{try{await send(a,{})}catch(e){oops(a)}});a.state.textContent='Removed, data kept';return}
+ button(a,j.state==='failed'?'Try again':'Install',()=>start(a))}
+function removeApp(a){const d=$('#ask'),h=el('h2','','Remove '+a.title+'?'),end=el('div','end'),no=el('button','cancel','Cancel'),yes=el('button','btn','🗑️ Remove');h.id='askt';no.onclick=()=>d.close();yes.onclick=async()=>{d.close();try{await send(a,{},'remove')}catch(e){oops(a)}};end.append(no,yes);
+ d.replaceChildren(h,el('p','hint','The app stops and its icon leaves the home screen. Its settings and data stay on the server, so you can put it back later just as it was.'),end);d.showModal()}
+const secretish=f=>/pass|secret|token|key|pwd/i.test(f.name);
+async function start(a){a.btn.disabled=true;try{const f=await(await fetch('api/app?id='+a.id)).json(),ask=f.fields.filter(x=>!x.select&&!x.default||/pass|pwd/i.test(x.name));if(ask.length)form(a,f.fields,ask);else await send(a,{})}catch(e){oops(a)}a.btn.disabled=false}
+function oops(a,t){a.msg.className='fail';a.msg.textContent=t||'The server did not answer. Try again.';a.msg.hidden=false}
+async function send(a,vals,action="install"){const r=await fetch('api/install',{method:'POST',headers:{'Content-Type':'application/json','X-RegNAS':'install'},body:JSON.stringify({id:a.id,env:vals,action})});const t=(await r.json()).text;if(!r.ok)return oops(a,t);jobs[a.name]={state:'working',text:t};hold[a.name]=Date.now()+4000;paint(a)}
+const hold={};
+function field(f){const w=el('div'),l=el('label','',f.label||f.name),id='f-'+f.name,row=el('div','row');l.htmlFor=id;w.append(l);if(f.description)w.append(el('p','hint',f.description));let i;
+ if(f.select){i=el('select');for(const o of f.select){const x=el('option','',o.text);x.value=o.value;x.selected=!!o.default;i.append(x)}}else{i=el('input');i.value=f.default||'';i.autocomplete='off';i.spellcheck=false}
+ i.id=id;i.name=f.name;row.append(i);if(!f.select&&secretish(f)){const g=el('button','','🎲 Make one');g.type='button';g.onclick=()=>{i.value=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join('')};row.append(g)}w.append(row);return w}
+function form(a,all,ask){const d=$('#ask'),f=el('form'),h=el('h2','','Set up '+a.title);h.id='askt';f.append(h,el('p','hint','Write down any password you choose. Leave a box empty if you do not use that feature. "Make one" fills in a random value.'));ask.forEach(x=>f.append(field(x)));
+ const rest=all.filter(x=>!ask.includes(x));if(rest.length){const m=el('details');m.append(el('summary','',`More settings (${rest.length}), already filled in`));rest.forEach(x=>m.append(field(x)));f.append(m)}
+ const end=el('div','end'),no=el('button','cancel','Cancel');no.type='button';no.onclick=()=>d.close();end.append(no,el('button','btn','🚀 Install'));f.append(end);
+ f.onsubmit=async e=>{e.preventDefault();const v={};for(const i of f.elements)if(i.name)v[i.name]=i.value;d.close();try{await send(a,v)}catch(x){oops(a)}};d.replaceChildren(f);d.showModal()}
+function show(){const hit=apps.filter(match),now=hit.slice(0,limit);for(const a of now){if(!a.card)card(a);paint(a)}
+ const cards=now.map(a=>a.card),box=$('#list');if(cards.length!==box.children.length||cards.some((c,i)=>c!==box.children[i]))box.replaceChildren(...cards);
+ $('#more').style.display=hit.length>limit?'block':'none';$('#more').textContent=`Show more (${hit.length-limit} left)`;
+ $('#empty').textContent=cat==='Installed'&&!q.value?'Nothing from this store is running yet.':'No app matches that search.';$('#empty').style.display=hit.length?'none':'block'}
+async function poll(){let busy=false;try{const s=await(await fetch('api/stats')).json(),old=jobs;up=s.store;ports=s.secure_ports||{};saved=s.saved||[];jobs=s.installs||{};for(const n in hold)if(hold[n]>Date.now()&&(jobs[n]||{}).state!=='working')jobs[n]=old[n];
+ for(const n in jobs)if(jobs[n].state==='done'&&!up[n]&&Date.now()/1000-jobs[n].at<60)jobs[n]={state:'working',text:'Almost ready'};
+ for(const n in jobs)if(jobs[n].state==='removed'&&up[n]&&Date.now()/1000-jobs[n].at<60)jobs[n]={state:'working',text:'Removing'};busy=Object.values(jobs).some(j=>j.state==='working');show()}catch(e){}setTimeout(poll,document.hidden?15000:busy?1500:5000)}
+Promise.all([fetch('api/store').then(r=>r.json()),fetch('api/config').then(r=>r.json())]).then(([s,c])=>{apps=s;env=c.portainer_env;trusted=c.trusted;if(c.host)$('#on').textContent='on '+c.host;direct=c.direct_ports||[];watchName(c.trusted);for(const a of s)a.text=(a.title+' '+a.about+' '+a.category).toLowerCase();
+ $('#count').textContent=`${s.length} apps to choose from.`;const n={};s.forEach(a=>n[a.category]=(n[a.category]||0)+1);
+ for(const name of['All','Tested','Installed',...Object.keys(n).filter(k=>k!=='Other').sort(),...(n.Other?['Other']:[])]){const b=el('button','',name);b.setAttribute('aria-pressed',name==='All');b.onclick=()=>{cat=name;limit=STEP;document.querySelectorAll('#tools button').forEach(x=>x.setAttribute('aria-pressed',x===b));show()};$('#tools').insertBefore(b,q)}
+ $('#more').onclick=()=>{limit+=STEP;show()};q.oninput=()=>{limit=STEP;show()};show();poll()}).catch(()=>{$('.sub').textContent='The app list could not be loaded. Refresh the page to try again.'});
+</script>
+</body>
+</html>

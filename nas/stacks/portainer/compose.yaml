@@ -1,0 +1,19 @@
+# REGTeches NAS - Docker manager (Ronald Goodchild)
+name: portainer
+services:
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: portainer
+    labels:
+      wud.watch.digest: "true"
+    command: -H unix:///var/run/docker.sock --templates http://host.docker.internal/templates.json
+    restart: always
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports:
+      - "9443:9443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer_data:/data
+volumes:
+  portainer_data:
+    name: portainer_data

@@ -1,0 +1,13 @@
+[Unit]
+Description=REGTeches container list for the home screen
+After=docker.service
+Wants=docker.service
+[Service]
+ExecStart=/usr/local/sbin/regnas-containers
+Restart=always
+RestartSec=10
+Nice=10
+ProtectSystem=strict
+ReadWritePaths=/var/lib/regnas-home
+[Install]
+WantedBy=multi-user.target

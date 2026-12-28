@@ -1,0 +1,7 @@
+[Unit]
+Description=Look every 15 minutes whether the server's address changed
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+[Install]
+WantedBy=timers.target

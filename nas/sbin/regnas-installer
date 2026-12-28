@@ -1,0 +1,607 @@
+#!/usr/bin/python3 -B
+"""REGTeches - installs and removes App Store apps on regnas (Ronald Goodchild).
+
+The home screen has no access to Docker. It drops a small request (app number and
+settings) in a folder, and this service checks it against the store list, checks what
+the app wants to do, then downloads and starts it. Results go to installs.json.
+"""
+import fcntl
+import http.client
+import importlib.util
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+import yaml
+
+QUEUE = Path("/var/lib/regnas-install/queue")   # the home screen can write here, nothing in it is trusted
+WORK = Path("/var/lib/regnas-install/work")     # installs in progress, so a half-finished one can be undone
+STATUS = Path("/var/lib/regnas-home/installs.json")
+SAVED = Path("/var/lib/regnas-home/saved.json")  # apps this service installed, also the removed ones whose data is kept
+STACKS = Path("/opt/stacks")
+HOME = STACKS / "home"
+OWNER, GROUP = pwd.getpwnam("admin")[2:4]
+MARK = "# Installed from the server App Store"
+MIN_FREE = 12 * 1024 ** 3
+START_WAIT = 150
+
+# Everything else an app file can ask for is refused: several of those settings hand over the whole server.
+SERVICE_KEYS = {"image", "container_name", "hostname", "domainname", "environment", "ports", "expose", "volumes", "command", "entrypoint", "restart",
+                "depends_on", "healthcheck", "networks", "labels", "user", "working_dir", "tty", "stdin_open", "init", "stop_grace_period", "stop_signal",
+                "shm_size", "tmpfs", "ulimits", "read_only", "mem_limit", "mem_reservation", "memswap_limit", "cpus", "cpu_shares", "deploy", "logging",
+                "cap_drop", "cap_add", "security_opt", "extra_hosts", "dns", "links", "platform", "pull_policy", "secrets", "configs", "group_add",
+                "sysctls", "devices", "oom_score_adj", "pids_limit", "annotations", "attach", "scale"}
+TOP_KEYS = {"name", "services", "volumes", "networks", "secrets", "configs", "version"}
+CAPS = {"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "NET_BIND_SERVICE", "SYS_CHROOT", "SYS_NICE", "NET_RAW", "AUDIT_WRITE"}
+BAD_ENV = re.compile(r"(PATH|HOME|SHELL|IFS|ENV|LD_(PRELOAD|AUDIT|DEBUG.*|LIBRARY.*)|DOCKER_(HOST|CONFIG|CONTEXT|TLS.*|CERT.*|API.*|CLI.*|DEFAULT.*|BUILD.*|HIDE.*|CONTENT.*)|COMPOSE_.*|PYTHON.*|BASH.*|GIT_.*|SSL_.*|HTTPS?_PROXY)", re.I)
+
+
+class Refused(Exception):
+    """A plain-language reason the person at the screen can act on."""
+
+
+def run(*cmd, env=None, timeout=120, cwd="/"):
+    base = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin", "HOME": "/root", "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.run(cmd, env={**(env or {}), **base}, capture_output=True, text=True, errors="replace", timeout=timeout, cwd=cwd)
+
+
+def store_apps(everything=False):
+    spec = importlib.util.spec_from_file_location("home_app", HOME / "app.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.OWNER_IDS = f"{OWNER}:{GROUP}"
+    mod.ZONE = run("timedatectl", "show", "-p", "Timezone", "--value").stdout.strip() or "UTC"
+    return {a["id"]: a for a in mod.load_all(everything)}
+
+
+# ---------- status shown on the page ----------
+installs = {}
+
+
+def say(name, state, text, **extra):
+    installs[name] = {"state": state, "text": text, "at": int(time.time()), **extra}
+    write_json(STATUS, installs)
+
+
+def write_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.chmod(0o644)
+    tmp.replace(path)
+
+
+def ours(folder):
+    """True for an app this service set up. Everything else on the server is off limits."""
+    f = folder / "compose.yaml"
+    if folder.is_symlink() or f.is_symlink() or not f.is_file():
+        return False
+    with f.open(errors="replace") as text:
+        return text.readline().startswith(MARK)
+
+
+# ---------- Docker ----------
+class DockerConn(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(300)
+        self.sock.connect("/var/run/docker.sock")
+
+
+def docker(path):
+    c = DockerConn("docker")
+    try:
+        c.request("GET", path)
+        r = c.getresponse()
+        data = json.loads(r.read() or "null")
+        return data if r.status < 300 else None
+    finally:
+        c.close()
+
+
+def pull(image, progress):
+    """Download one image and report how far along it is."""
+    if "@" not in image and ":" not in image.rpartition("/")[2]:
+        image += ":latest"
+    c, sizes, last = DockerConn("docker"), {}, 0
+    try:
+        c.request("POST", "/images/create?fromImage=" + quote(image, safe=""))
+        r = c.getresponse()
+        if r.status >= 300:
+            raise Refused("The download was refused: " + json.loads(r.read()).get("message", "")[:200])
+        for line in r:
+            m = json.loads(line)
+            if "error" in m:
+                raise Refused("The download failed: " + m["error"][:200])
+            d = m.get("progressDetail") or {}
+            if m.get("status") == "Downloading" and d.get("total"):
+                sizes[m["id"]] = [d["current"], d["total"]]
+            elif m.get("status") in ("Download complete", "Pull complete") and m.get("id") in sizes:
+                sizes[m["id"]][0] = sizes[m["id"]][1]
+            if time.time() - last > 1 and sizes:
+                last = time.time()
+                progress(sum(s[0] for s in sizes.values()) / sum(s[1] for s in sizes.values()))
+    finally:
+        c.close()
+
+
+def containers(project):
+    f = quote(json.dumps({"label": ["com.docker.compose.project=" + project]}))
+    return docker(f"/containers/json?all=1&filters={f}") or []
+
+
+# ---------- turning a store entry into an app file ----------
+def settings(app, given):
+    """The app's own settings only, with the person's answers checked."""
+    out = {}
+    for e in app["env"]:
+        k, options = e["name"], [str(o["value"]) for o in e.get("select", [])]
+        value = str(e.get("default") or next((o["value"] for o in e.get("select", []) if o.get("default")), "") or "")
+        if k in given and not e.get("preset"):
+            value = given[k]
+            if not isinstance(value, str) or len(value) > 4000 or re.search(r"[\x00-\x1f\x7f]", value):
+                raise Refused(f"The value for {e.get('label') or k} can't be used.")
+            if options and value not in options:
+                raise Refused(f"Pick one of the listed choices for {e.get('label') or k}.")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", k) or BAD_ENV.fullmatch(k):
+            raise Refused(f"This app uses a setting name ({k}) that isn't allowed here. Use Portainer for it.")
+        out[k] = value
+    return out
+
+
+def single(app):
+    """App file for a one-container app. Values are filled in by Docker Compose from the settings."""
+    svc = {"image": app["images"][0], "container_name": app["name"], "restart": "always",
+           "environment": {e["name"]: "${%s}" % e["name"] for e in app["env"]},
+           "ports": [f"{h}:{c}/{p}" for h, c, p, *_ in app["ports"]], "volumes": []}
+    named = {}
+    for v in app.get("volumes", []):
+        src = v["bind"]
+        if not src.startswith("/"):
+            named[src] = {}
+        svc["volumes"].append({"type": "bind" if src.startswith("/") else "volume", "source": src, "target": v["container"], "read_only": bool(v.get("readonly"))})
+    for k in ("command", "hostname"):
+        if k in app:
+            svc[k] = app[k]
+    if app.get("interactive"):
+        svc.update(stdin_open=True, tty=True)
+    if app.get("network") not in (None, "", "bridge"):
+        svc["network_mode"] = app["network"]
+    if app.get("privileged"):
+        svc["privileged"] = True
+    return {"services": {app["name"]: svc}, **({"volumes": named} if named else {})}
+
+
+def fetch_stack(app, tmp):
+    """Get a community app file, plus the folder it lives in, from its public list."""
+    url, stackfile = app["repository"]["url"], app["repository"]["stackfile"].lstrip("/")
+    if not re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/?", url) or ".." in stackfile.split("/"):
+        raise Refused("This app's source address isn't one the installer accepts.")
+    r = run("git", "clone", "-q", "--depth", "1", "--filter=blob:none", "--sparse", "-c", "core.symlinks=false", url.rstrip("/"), str(tmp / "repo"), timeout=180)
+    if r.returncode == 0 and "/" in stackfile:
+        r = run("git", "-C", str(tmp / "repo"), "sparse-checkout", "set", "--", str(Path(stackfile).parent), timeout=180)
+    f = tmp / "repo" / stackfile
+    if r.returncode or not f.is_file() or f.is_symlink():
+        raise Refused("The app's file could not be downloaded from its public list. It may have been moved.")
+    return f
+
+
+def inside(path, folder):
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    return path == folder or path.startswith(folder + "/")
+
+
+def precheck(raw, folder):
+    """Refuse things that make Docker Compose read other files before its result can be checked."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("services"), dict):
+        raise Refused("The app's file isn't a valid Docker app.")
+    if set(k for k in raw if not k.startswith("x-")) - TOP_KEYS:
+        raise Refused("This app needs special setup that only works through Portainer.")
+    for s in raw["services"].values():
+        if not isinstance(s, dict) or "extends" in s or "label_file" in s:
+            raise Refused("This app needs special setup that only works through Portainer.")
+        files = s.get("env_file") or []
+        for f in files if isinstance(files, list) else [files]:
+            f = f.get("path", "") if isinstance(f, dict) else str(f)
+            if "$" in f or not inside(folder / f, folder):
+                raise Refused("This app tries to read a file outside its own folder.")
+    for kind in ("secrets", "configs"):
+        for s in (raw.get(kind) or {}).values():
+            if not isinstance(s, dict) or "$" in str(s.get("file", "")) or ("file" in s and not inside(folder / str(s["file"]), folder)) or "environment" in s:
+                raise Refused("This app tries to read a file outside its own folder.")
+
+
+def mounted(p):
+    """True for a drive that is open, and for the starter Storage folder (a bind mount, which os.path.ismount misses)."""
+    return any(x.split()[4] == str(p) for x in Path("/proc/self/mountinfo").read_text().splitlines())
+
+
+def allowed_bind(src, name, read_only):
+    src = os.path.realpath(src)
+    if src in ("/etc/localtime", "/etc/timezone") or src.startswith("/usr/share/zoneinfo/"):
+        return read_only
+    if inside(src, STACKS / name):
+        return True
+    m = re.fullmatch(r"/srv/([^/]+)/([^/]+)(/.*)?", src)
+    return bool(m) and mounted("/srv/" + m[1]) and m[2] not in ("Backups", "RAID-kept-files", "lost+found")
+
+
+def check(cfg, name):
+    """Only ordinary apps get through: no control of the server, no files that aren't theirs."""
+    no = "This app wants more control of the server than the App Store allows (%s). Install it through Portainer if you trust it."
+    for n, s in cfg["services"].items():
+        extra = {k for k, v in s.items() if k not in SERVICE_KEYS and v not in (None, False, [], {}, "")}
+        if s.get("build"):
+            raise Refused("This app has to be built from source, which the App Store can't do.")
+        if extra:
+            raise Refused(no % ", ".join(sorted(extra)))
+        if set(c.upper().removeprefix("CAP_") for c in s.get("cap_add") or []) - CAPS:
+            raise Refused(no % "extra system rights")
+        if [o for o in s.get("security_opt") or [] if not re.fullmatch(r"no-new-privileges([:=]true)?", o)]:
+            raise Refused(no % "security turned off")
+        if [d for d in s.get("devices") or [] if not re.fullmatch(r"/dev/dri(/(card|renderD)\d+)?", d.get("source", ""))]:
+            raise Refused(no % "direct access to hardware")
+        if [k for k in s.get("sysctls") or {} if not k.startswith("net.")]:
+            raise Refused(no % "system settings")
+        if any((r or {}).get("reservations", {}).get("devices") for r in [(s.get("deploy") or {}).get("resources")]):
+            raise Refused("This app needs a graphics card this server doesn't have.")
+        for v in s.get("volumes") or []:
+            if v["type"] == "bind" and not allowed_bind(v["source"], name, v.get("read_only")):
+                raise Refused(no % ("the folder " + v["source"]))
+            if v["type"] not in ("bind", "volume", "tmpfs"):
+                raise Refused(no % "a special kind of storage")
+    for kind in ("volumes", "networks"):
+        for v in (cfg.get(kind) or {}).values():
+            v = v or {}
+            if v.get("external"):
+                raise Refused("This app expects another app's storage or network to exist already. Use Portainer for it.")
+            if v.get("driver_opts") or v.get("driver") not in (None, "", "local", "bridge"):
+                raise Refused(no % "special storage or network")
+            if not str(v.get("name", name + "_")).startswith(name + "_"):
+                v["name"] = f"{name}_{v['name']}"  # never share another app's data by accident
+
+
+def busy_ports():
+    used = {int(m) for m in re.findall(r":(\d+)\s+\S+:\*", run("ss", "-Hltun").stdout)}
+    for c in docker("/containers/json?all=1") or []:  # stopped apps keep their ports
+        info = docker(f"/containers/{c['Id']}/json") or {}
+        for b in ((info.get("HostConfig") or {}).get("PortBindings") or {}).values():
+            used |= {int(x["HostPort"]) for x in b or [] if x.get("HostPort", "").isdigit()}
+    return used
+
+
+def fix_ports(cfg):
+    """Move the app to free ports when another app already has the ones it wants."""
+    used, moved = busy_ports(), {}
+    wanted = {int(p["published"]) for s in cfg["services"].values() for p in s.get("ports") or [] if str(p.get("published", "")).isdigit()}
+    for s in cfg["services"].values():
+        for p in s.get("ports") or []:
+            old = str(p.get("published") or "")
+            if not old:
+                continue
+            if not old.isdigit():
+                raise Refused("This app needs a whole range of ports. Use Portainer for it.")
+            old = int(old)
+            if old in used and old not in moved:
+                if old < 1024 and old not in (80, 443):
+                    raise Refused(f"This app needs port {old}, and the server is already using it.")
+                new = 8100 if old < 1024 else old + 1
+                while new in used or new in wanted or new in moved.values():
+                    new += 1
+                if new > 65000:
+                    raise Refused("No free port was found for this app.")
+                moved[old] = new
+            p["published"] = str(moved.get(old, old))
+    return moved
+
+
+def own_folder(cfg, name):
+    """One public list keeps data in /portainer/Files. Here every app keeps it in its own folder."""
+    for s in cfg["services"].values():
+        for v in s.get("volumes") or []:
+            m = re.fullmatch(r"/portainer/Files/AppData/(?:Config/)?(.+)", v.get("source") or "")
+            if v["type"] == "bind" and m:
+                v["source"] = os.path.normpath(f"{STACKS}/{name}/{m[1]}")
+
+
+def copy_repo_files(cfg, src, dest):
+    """Bring along config files that ship with the app."""
+    paths = [v["source"] for s in cfg["services"].values() for v in s.get("volumes") or [] if v["type"] == "bind"]
+    paths += [s["file"] for k in ("secrets", "configs") for s in (cfg.get(k) or {}).values() if s.get("file")]
+    for p in paths:
+        if not p.startswith(str(dest) + "/"):
+            continue
+        rel = os.path.relpath(p, dest)
+        have = src / rel
+        if have.exists() and inside(have, src) and not Path(p).exists() and not have.is_symlink():
+            Path(p).parent.mkdir(parents=True, exist_ok=True)
+            if have.is_dir():
+                shutil.copytree(have, p, symlinks=True, ignore=lambda d, names: [n for n in names if os.path.islink(os.path.join(d, n))])
+            else:
+                shutil.copy(have, p)
+    run("chown", "-R", "-h", f"{OWNER}:{GROUP}", str(dest))
+
+
+def make_folders(cfg):
+    for s in cfg["services"].values():
+        user = str(((docker(f"/images/{quote(s['image'], safe='')}/json") or {}).get("Config") or {}).get("User") or "")
+        user = str(s.get("user") or user).split(":")[0]
+        uid = int(user) if user.isdigit() and int(user) else OWNER
+        for v in s.get("volumes") or []:
+            p = Path(v["source"]) if v["type"] == "bind" else None
+            if p and not p.exists():
+                missing = [p] + [q for q in p.parents if not q.exists()]
+                p.mkdir(parents=True)
+                for q in missing:
+                    os.chown(q, OWNER, GROUP)
+                if str(p).startswith(str(STACKS)):
+                    os.chown(p, uid, uid if uid != OWNER else GROUP)
+
+
+def volumes(name):
+    out = run("docker", "volume", "ls", "-q", "--filter", "label=com.docker.compose.project=" + name).stdout.split()
+    return [v for v in out if v.startswith(name + "_")]
+
+
+# ---------- the install itself ----------
+def undo(name, fresh, kept):
+    """Remove a failed install. Folders and volumes that existed before are never touched."""
+    folder = STACKS / name
+    if containers(name):
+        run("docker", "compose", "-p", name, "down", "--remove-orphans", timeout=180)
+    for v in volumes(name):
+        if v not in kept:
+            run("docker", "volume", "rm", v)
+    if fresh and folder.is_dir() and not folder.is_symlink() and folder.parent == STACKS:
+        shutil.rmtree(folder)
+    elif (folder / "compose.yaml.before").exists():
+        (folder / "compose.yaml.before").replace(folder / "compose.yaml")
+    elif (folder / "compose.yaml").exists() and (folder / "compose.yaml").read_text().startswith(MARK):
+        (folder / "compose.yaml").unlink()
+
+
+def web_port(cfg, app):
+    first = [p[1] for p in app["ports"]]
+    ports = [(int(p["published"]), p["target"]) for s in cfg["services"].values() for p in s.get("ports") or [] if p.get("published") and p.get("protocol", "tcp") == "tcp"]
+    return [p[0] for p in sorted(ports, key=lambda p: first.index(p[1]) if p[1] in first else 99)][:4]
+
+
+def last_words(container):
+    """The line that explains a crash, or the last few lines when none stands out."""
+    log = run("docker", "logs", "--tail", "40", container)
+    lines = [x.strip() for x in (log.stdout + log.stderr).splitlines() if x.strip()]
+    errors = [x for x in lines if re.search(r"error|fatal|must |required|not found|denied|invalid", x, re.I)]
+    return " ".join(errors[-2:] or lines[-3:])[:400] or "it left no message."
+
+
+def wait_ready(name, ports):
+    """True when a page answers, False when it runs without one, None when its page only shows an error. Raises when it keeps crashing."""
+    end, broken = time.time() + START_WAIT, 0
+    while time.time() < end:
+        time.sleep(3)
+        cs = [docker(f"/containers/{c['Id']}/json") for c in containers(name)]
+        bad = [c for c in cs if c and (c["RestartCount"] >= 3 or (c["State"]["Status"] == "exited" and c["State"]["ExitCode"]))]
+        if bad or not cs:
+            raise Refused("The app started but keeps stopping. It says: " + last_words(bad[0]["Id"]) if bad else "The app did not start.")
+        for p in ports:
+            c = http.client.HTTPConnection("127.0.0.1", p, timeout=4)
+            try:
+                c.request("GET", "/", headers={"User-Agent": "regnas-installer"})
+                code = c.getresponse().status
+                if code < 500 or code == 501:
+                    return True
+                broken = broken + 1 if code == 500 else 0
+                if broken > 12:  # half a minute of nothing but errors
+                    return None
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                c.close()
+        if not ports and time.time() > end - START_WAIT + 25:
+            return False
+    return False
+
+
+def keep_after_reboot(cfg, name):
+    """Community apps often forget to say they should start again after a reboot."""
+    for c in containers(name):
+        info = docker(f"/containers/{c['Id']}/json") or {}
+        if (info.get("State") or {}).get("Running") and info["HostConfig"]["RestartPolicy"]["Name"] in ("", "no"):
+            run("docker", "update", "--restart", "unless-stopped", c["Id"])
+            cfg["services"][c["Labels"]["com.docker.compose.service"]]["restart"] = "unless-stopped"
+
+
+def save(cfg, folder, title):
+    f = folder / "compose.yaml"
+    tmp = folder / ".compose.new"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:  # it holds the app's passwords
+        out.write(f"{MARK}: {title} (REGTeches, Ronald Goodchild)\n" + yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
+    os.chown(tmp, OWNER, GROUP)
+    tmp.replace(f)
+
+
+def remove(app):
+    """Take the app off. Its folder, volumes and settings all stay."""
+    name = app["name"]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name) or not ours(STACKS / name):
+        raise Refused("This app wasn't installed from the App Store, so it can't be removed here.")
+    images = {c["Image"] for c in containers(name)}
+    r = run("docker", "compose", "-p", name, "down", timeout=240)
+    if r.returncode or containers(name):
+        raise Refused("The app could not be removed: " + r.stderr.strip()[-200:])
+    for i in images:  # frees space; Docker itself refuses when another app still uses one
+        run("docker", "rmi", i)
+    say(name, "removed", "Removed. Its data is kept.")
+
+
+def install(app, given):
+    name, title, folder = app["name"], app["title"], STACKS / app["name"]
+    note = WORK / name
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+        raise Refused("This app's name can't be used.")
+    if app["risky"] or app.get("privileged"):
+        raise Refused("This app gets full control of the server, so it has to be installed through Portainer.")
+    back = ours(folder)  # removed earlier: bring it back with its own settings and passwords
+    old = containers(name)
+    if old and (not back or any(c["State"] == "running" for c in old)):
+        raise Refused("This app is already installed.")
+    if folder.is_symlink() or ((folder / "compose.yaml").exists() and not back):
+        raise Refused(f"There is already something else in {folder}.")
+    if shutil.disk_usage("/var/lib/docker").free < MIN_FREE:
+        raise Refused("The system drive is too full to install more apps. Free up some space first.")
+    env = {} if back else settings(app, given)
+    secret = sorted((v for e in app["env"] for v in [env.get(e["name"], "")] if len(v) >= 4 and re.search("PASS|SECRET|KEY|TOKEN|PWD", e["name"], re.I)), key=len, reverse=True)
+    fresh = not folder.exists()
+    tmp = Path(tempfile.mkdtemp(prefix="regnas-install-"))
+    try:
+        if back:
+            raw, base = yaml.safe_load((folder / "compose.yaml").read_text()), folder
+            secret = sorted((str(v) for s in raw["services"].values() for k, v in (s.get("environment") or {}).items() if v and len(str(v)) >= 4 and re.search("PASS|SECRET|KEY|TOKEN|PWD", k, re.I)), key=len, reverse=True)
+        elif app["kind"] == 3:
+            source = fetch_stack(app, tmp)
+            raw, base = yaml.safe_load(source.read_text()), source.parent
+        else:
+            raw, base = single(app), tmp
+        precheck(raw, base)
+        raw.pop("name", None)
+        work = tmp / "back.yaml" if back else base / ".regnas.yaml"
+        work.write_text(yaml.safe_dump(raw, sort_keys=False))
+        if not back and not (base / "stack.env").exists():  # Portainer's own name for the settings file
+            (base / "stack.env").write_text("".join(f"{k}='{v}'\n" for k, v in env.items() if "'" not in v))
+        r = run("docker", "compose", "-p", name, "--env-file", "/dev/null", "-f", str(work), "config", "--format", "json", env=env)
+        if r.returncode:
+            raise Refused("The app's settings don't add up: " + r.stderr.strip()[-300:])
+        # paths next to the app file belong in the app's own folder
+        cfg = json.loads(r.stdout if back else r.stdout.replace(json.dumps(str(base))[1:-1] + "/", str(folder) + "/"))
+        cfg["name"] = name
+        for s in cfg["services"].values():
+            s.pop("pull_policy", None)
+        own_folder(cfg, name)
+        check(cfg, name)
+        if old and run("docker", "compose", "-p", name, "down", timeout=180).returncode:
+            raise Refused("The stopped copy of this app could not be cleared.")
+        taken = {n.strip("/") for c in docker("/containers/json?all=1") or [] for n in c["Names"]}
+        for s in cfg["services"].values():
+            if s.get("container_name") in taken:
+                raise Refused(f"Another app is already using the name {s['container_name']}.")
+        moved = fix_ports(cfg)
+
+        if back:  # must exist before anything can fail, or undoing would lose the app's saved passwords
+            shutil.copy2(folder / "compose.yaml", folder / "compose.yaml.before")
+            os.chown(folder / "compose.yaml.before", OWNER, GROUP)
+        note.write_text(json.dumps({"fresh": fresh, "kept": volumes(name)}))
+        images = sorted({s["image"] for s in cfg["services"].values()})
+        for i, image in enumerate(images):
+            part = f" part {i + 1} of {len(images)}" if len(images) > 1 else ""
+            say(name, "working", f"Downloading{part}", percent=0)
+            pull(image, lambda f: say(name, "working", f"Downloading{part}", percent=round(100 * (i + f) / len(images))))
+        say(name, "working", "Starting")
+        folder.mkdir(exist_ok=True)
+        os.chown(folder, OWNER, GROUP)
+        if app["kind"] == 3 and not back:
+            copy_repo_files(cfg, base, folder)
+        make_folders(cfg)
+        save(cfg, folder, title)
+        r = run("docker", "compose", "-p", name, "-f", str(folder / "compose.yaml"), "up", "-d", "--no-build", "--pull", "never", timeout=420)
+        if r.returncode:
+            raise Refused("The app could not start: " + r.stderr.strip()[-300:])
+        web = wait_ready(name, web_port(cfg, app))
+        keep_after_reboot(cfg, name)
+        save(cfg, folder, title)
+        text = {True: "Ready", None: "Installed, but its page shows an error. One of the settings may be wrong."}.get(web, "Installed. It has no web page yet, or it is still starting.")
+        if moved:
+            text += " Moved to a free port: " + ", ".join(f"{a} is now {b}" for a, b in moved.items()) + "."
+        note.unlink(missing_ok=True)
+        (folder / "compose.yaml.before").unlink(missing_ok=True)
+        say(name, "done", text, **({"warn": True} if web is None else {}))
+    except Exception as e:
+        if note.exists():
+            undo(name, **json.loads(note.read_text()))
+            note.unlink()
+        text = str(e) if isinstance(e, Refused) else "Something went wrong on the server. Try again in a minute."
+        for s in secret:
+            text = text.replace(s, "•••")
+        if not isinstance(e, Refused):
+            print("install failed:", name, type(e).__name__, "line", e.__traceback__.tb_lineno, flush=True)
+        raise Refused(text) from None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def backup_running():
+    try:
+        with open("/run/regnas-backup.lock") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def take(path):
+    """Read a request once and delete it: it can hold a password."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(fd, "rb") as f:
+            data = json.loads(f.read(70000))
+        return (data["id"], data["env"], data["action"]) if isinstance(data["id"], int) and isinstance(data["env"], dict) and data["action"] in ("install", "remove") else None
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    finally:
+        try:
+            os.unlink(path)
+        except OSError as e:
+            print("could not remove a request:", e, flush=True)
+
+
+def main():
+    try:
+        installs.update({k: v for k, v in json.loads(STATUS.read_text()).items() if v["state"] == "failed"})
+    except (OSError, ValueError, KeyError):
+        pass
+    for note in WORK.iterdir():  # the server went down in the middle of an install
+        undo(note.name, **json.loads(note.read_text()))
+        note.unlink()
+        say(note.name, "failed", "The server restarted during the install. Try again.")
+    print("installer ready", flush=True)
+    saved = None
+    while True:
+        time.sleep(1)
+        now = sorted(f.name for f in STACKS.iterdir() if ours(f))
+        if now != saved:
+            write_json(SAVED, now)
+            saved = now
+        waiting = sorted((p for p in QUEUE.iterdir() if p.suffix == ".json"), key=lambda p: p.lstat().st_mtime)
+        if not waiting:
+            continue
+        if backup_running():
+            continue
+        req = take(waiting[0])
+        app = store_apps().get(req[0]) if req else None
+        if not app:
+            print("ignored a request that isn't in the store", flush=True)
+            continue
+        action = req[2]
+        print(action, app["name"], flush=True)
+        say(app["name"], "working", "Removing" if action == "remove" else "Checking")
+        try:
+            remove(app) if action == "remove" else install(app, req[1])
+            print(action, "finished:", app["name"], flush=True)
+        except (Refused, subprocess.TimeoutExpired, OSError) as e:
+            print(action, "failed:", app["name"], flush=True)
+            if not isinstance(e, Refused):
+                e = "The server took too long. Try again in a minute."
+            say(app["name"], "failed", str(e))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

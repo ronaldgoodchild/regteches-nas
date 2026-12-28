@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>Terminal</title>
+<!-- REGTeches Control Panel. Author: Ronald Goodchild. Display: xterm.js (MIT, see xterm-LICENSE.txt) -->
+<link rel="stylesheet" href="xterm.css">
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;color-scheme:dark}
+body{display:flex;flex-direction:column;height:100dvh;background:#0a1630;color:#fff;font:14px/1.4 Inter,"Segoe UI",system-ui,sans-serif}
+header{display:flex;gap:8px;align-items:center;padding:9px 12px;background:#12305c;flex-wrap:wrap}
+h1{font-size:17px;margin-right:auto}
+#dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#ffb84d;margin-left:8px}#dot.on{background:#43d19e}#dot.off{background:#ff6b7d}
+button,a{font:600 13px/1.3 inherit;font-family:inherit;color:#fff;background:rgba(255,255,255,.15);border:0;border-radius:11px;padding:9px 13px;text-decoration:none;cursor:pointer;white-space:nowrap}
+button:hover,a:hover{background:rgba(255,255,255,.28)}:focus-visible{outline:3px solid #7cc0ff;outline-offset:1px}
+#t{flex:1;min-height:0;padding:8px 4px 4px 10px;overflow:hidden}
+#keys{display:none;gap:6px;padding:7px 8px;background:#12305c;overflow-x:auto}#keys button.on{background:#2f7df0}
+@media(pointer:coarse),(max-width:700px){#keys{display:flex}}
+#msg{position:fixed;left:50%;top:45%;transform:translate(-50%,-50%);background:#12305c;border:1px solid rgba(255,255,255,.2);border-radius:18px;padding:20px 24px;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,.6);z-index:20}#msg p{margin-bottom:13px}#msg[hidden]{display:none}
+</style>
+</head>
+<body>
+<header><h1>⌨️ Terminal<i id="dot" role="img" aria-label="Connecting"></i></h1><button id="copy">Copy</button><button id="paste">Paste</button><button id="less" aria-label="Smaller text">A−</button><button id="more" aria-label="Larger text">A+</button><button id="new">New</button><a href="./">🎛️ Control Panel</a></header>
+<div id="t"></div>
+<div id="keys"><button data-k="esc">Esc</button><button data-k="tab">Tab</button><button data-k="ctrl">Ctrl</button><button data-k="c">Ctrl+C</button><button data-k="up">↑</button><button data-k="down">↓</button><button data-k="left">←</button><button data-k="right">→</button></div>
+<div id="msg" role="alert" hidden><p></p><button></button></div>
+<script nonce="__NONCE__" src="xterm.js"></script><script nonce="__NONCE__" src="addon-fit.js"></script>
+<script nonce="__NONCE__">
+const $=s=>document.querySelector(s);let store={};try{store=localStorage}catch(e){}
+const term=new Terminal({fontSize:+store.termsize||15,fontFamily:'"Cascadia Mono",Consolas,Menlo,monospace',cursorBlink:true,scrollback:5000,theme:{background:'#0a1630',foreground:'#e6eefc',cursor:'#7cc0ff',selectionBackground:'#2f5fae'}});
+const fit=new FitAddon.FitAddon();term.loadAddon(fit);term.open($('#t'));fit.fit();
+let ws,ready=false,tries=0,ctrl=false,timer,ended=false;
+const say=(text,label,fn)=>{const m=$('#msg');m.hidden=!text;if(text){m.querySelector('p').textContent=text;const b=m.querySelector('button');b.textContent=label;b.onclick=()=>{m.hidden=true;fn()};b.focus()}};
+const dot=(c,t)=>{$('#dot').className=c;$('#dot').setAttribute('aria-label',t)};
+const send=o=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(o))};
+function keys(d){if(!ready)return;if(ctrl&&d.length===1){const c=d.toUpperCase().charCodeAt(0);if(c>=64&&c<=95)d=String.fromCharCode(c&31);ctrl=false;$('[data-k=ctrl]').classList.remove('on')}for(let i=0;i<d.length;i+=8000)send({keys:d.slice(i,i+8000)})}
+async function connect(fresh){clearTimeout(timer);if(ws){ws.onclose=null;ws.close()}ready=false;ended=false;say('');dot('','Connecting');
+ try{const r=await fetch('api/state',{headers:{'X-Idle':'1'},signal:AbortSignal.timeout(15000)});if(r.status===401||r.status===403)return location.replace('./#terminal')}catch(e){return again()}
+ fit.fit();const w=ws=new WebSocket(`wss://${location.host}/api/terminal?cols=${term.cols}&rows=${term.rows}${fresh?'&new=1':''}`);w.binaryType='arraybuffer';term.reset();
+ w.onopen=()=>{tries=0;dot('on','Connected')};
+ w.onmessage=e=>{if(typeof e.data!=='string')return term.write(new Uint8Array(e.data));const m=JSON.parse(e.data);if(m.ready)term.write('',()=>{ready=true;size();term.focus()});if(m.over){ended=true;ready=false}};
+ w.onclose=e=>{if(w!==ws)return;ready=false;dot('off','Not connected');if(e.code===4001)location.replace('./#terminal');else if(ended)say('This terminal has ended.','Start a new one',()=>connect(false));else again()}}
+function again(){dot('off','Not connected');if(++tries>5)return say('The connection to the server was lost.','Connect again',()=>{tries=0;connect(false)});timer=setTimeout(()=>connect(false),1000*tries)}
+const size=()=>send({cols:term.cols,rows:term.rows});
+term.onData(keys);term.onResize(()=>ready&&size());
+let rt;new ResizeObserver(()=>{clearTimeout(rt);rt=setTimeout(()=>fit.fit(),80)}).observe($('#t'));
+const put=async()=>{const s=term.getSelection();if(s)try{await navigator.clipboard.writeText(s)}catch(e){}};
+// Ctrl+C copies when something is selected and otherwise stops the program, like Windows Terminal. Ctrl+V pastes.
+term.attachCustomKeyEventHandler(e=>{if(e.type!=='keydown'||!e.ctrlKey||e.altKey)return true;if(e.code==='KeyC'&&(term.hasSelection()||e.shiftKey)){e.preventDefault();put().then(()=>term.clearSelection());return false}if(e.code==='KeyV')return false;return true});
+$('#copy').onclick=()=>{put();term.focus()};
+$('#paste').onclick=async()=>{try{term.paste(await navigator.clipboard.readText())}catch(e){say('The browser does not allow the Paste button. Use Ctrl+V, or press and hold on a phone.','OK',()=>{})}term.focus()};
+const zoom=n=>{term.options.fontSize=Math.max(9,Math.min(28,term.options.fontSize+n));try{store.termsize=term.options.fontSize}catch(e){}fit.fit();term.focus()};
+$('#less').onclick=()=>zoom(-1);$('#more').onclick=()=>zoom(1);
+$('#new').onclick=()=>say('Close this terminal and start a new one? Anything still running in it stops.','Start a new one',()=>connect(true));
+addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#msg').hidden&&ready){say('');term.focus()}});
+const K={esc:'\x1b',tab:'\t',c:'\x03',up:'A',down:'B',right:'C',left:'D'};
+for(const b of document.querySelectorAll('#keys button')){b.onpointerdown=e=>e.preventDefault();b.onclick=()=>{const k=b.dataset.k;if(k==='ctrl'){ctrl=!ctrl;b.classList.toggle('on',ctrl)}else keys(K[k].length===1&&'ABCD'.includes(K[k])?'\x1b'+(term.modes.applicationCursorKeysMode?'O':'[')+K[k]:K[k]);term.focus()}}
+connect(false);
+</script>
+</body>
+</html>

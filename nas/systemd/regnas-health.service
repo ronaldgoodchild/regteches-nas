@@ -1,0 +1,15 @@
+[Unit]
+Description=REGTeches health check for the home screen
+After=docker.service
+Wants=docker.service
+[Service]
+ExecStart=/usr/local/sbin/regnas-health
+Restart=always
+RestartSec=10
+Nice=10
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/regnas-home -/var/lib/regnas-control
+[Install]
+WantedBy=multi-user.target

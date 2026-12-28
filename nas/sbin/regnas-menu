@@ -1,0 +1,28 @@
+#!/bin/bash
+# REGTeches NAS - the menu in the terminal (Ronald Goodchild)
+((EUID)) && exec sudo "$0" "$@"
+B=$'\e[1;36m' Y=$'\e[1;33m' G=$'\e[1;32m' N=$'\e[0m'
+first(){ grep -q '"first": true' /etc/regnas-control/password.json 2>/dev/null; }
+ip(){ command ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p'; }
+addresses(){ local a; a=$(ip); a=${a:-$(hostname)}
+  echo "  🏠 Home screen     ${B}http://$a${N}"; echo "  🎛️  Control Panel   ${B}https://$a:9444${N}"
+  echo "  📁 Shared folder   ${B}\\\\$a\\Storage${N}   (type it in File Explorer)"; echo "  👤 User name       ${B}admin${N}"; }
+if [ "${1:-}" = --short ]; then addresses; first && echo "  ${Y}⚠️  Still using the starting password. Change it: sudo regnas-menu${N}"; exit 0; fi
+while true; do
+  echo; echo "${B}━━━ 🛠️  REGTeches NAS on $(hostname) ━━━${N}"; addresses; echo
+  first && { echo "  ${Y}⚠️  You are still using the starting password.${N}"; echo "  ${Y}   Choose 1 to change it now. The Control Panel asks for it too.${N}"; echo; }
+  echo "  1) 🔑 Change the password"; echo "  2) 🩺 Check that everything works"; echo "  3) 💾 Back up the settings now"; echo "  4) ♻️  Put a backup back"; echo "  5) 🔄 Restart the server"; echo "  0) Close this menu"; echo
+  read -rp "  Your choice: " c || exit 0
+  case $c in
+    1) regnas-password;;
+    2) for s in docker smbd regnas-control regnas-health regnas-containers regnas-installer; do printf '  %-20s %s\n' "$s" "$(systemctl is-active "$s")"; done
+       docker ps -a --format '  {{.Names}}: {{.Status}}'
+       python3 -c 'import json
+p=[x for x in json.load(open("/var/lib/regnas-home/health.json"))["problems"] if x["level"]!="info"]
+print("\n  No problems found." if not p else "\n  To look at:"); [print("  -",x["title"]+".",x["tip"]) for x in p]' 2>/dev/null;;
+    3) systemctl start regnas-backup && echo "  ${G}Done.${N}" || echo "  It failed. See: journalctl -u regnas-backup";;
+    4) regnas-restore;;
+    5) read -rp "  Restart now? (y/n) " a; [ "$a" = y ] && { systemctl reboot; exit 0; };;
+    0|q|"") exit 0;;
+  esac
+done

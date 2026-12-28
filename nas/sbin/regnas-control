@@ -1,0 +1,934 @@
+#!/usr/bin/env python3
+"""REGTeches Control Panel. Author: Ronald Goodchild
+
+A small HTTPS service of its own, apart from the home screen: the home screen has no password and no control over the
+server. Everything here except the sign-in page needs a session, and only the fixed actions below can be asked for.
+Password: sudo regnas-password.   Page: control.html next to the home screen's files.   Standard library only.
+"""
+import base64
+import collections
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import pwd
+import re
+import secrets
+import select
+import socket
+import ssl
+import struct
+import subprocess
+import termios
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+PORT = int(os.environ.get("PORT", "9444"))
+ETC, VAR = Path(os.environ.get("ETC", "/etc/regnas-control")), Path(os.environ.get("CONTROL_DIR", "/var/lib/regnas-control"))
+HOME = Path(os.environ.get("HOME_DIR", "/opt/stacks/home"))
+HEALTH, BACKUPS = Path("/var/lib/regnas-home/health.json"), Path("/srv/Storage/Backups/settings")
+TASK, NOTIFY = os.environ.get("TASK", "/usr/local/sbin/regnas-control-task"), "/usr/local/sbin/regnas-notify"
+POWER = os.environ.get("POWER", "systemctl").split()   # tests put a harmless command here
+ADMIN = os.environ.get("ADMIN", "/usr/local/sbin/regnas-control-admin")
+RAID = os.environ.get("RAID", "/usr/local/sbin/regnas-raid")
+IDLE, LONGEST = 1800, 12 * 3600                        # seconds until a session ends
+KEEP = 30 * 86400                                      # the same with "keep me signed in on this device"
+FILES = {"/xterm.js": "text/javascript", "/addon-fit.js": "text/javascript", "/xterm.css": "text/css"}
+INFO = ("shares", "security", "remote", "users", "network", "center", "region", "devices", "raid")
+CHANGES = ("share-add", "share-readonly", "share-remove", "share-password", "ssh-password", "ssh-home", "firewall-on", "tailscale", "smb", "user-add", "user-password", "user-access", "user-remove", "net-test", "timezone", "ntp", "usb-open", "usb-eject", "raid-check", "raid-putback", "raid-forget", "raid-drop-kept")
+ERASE = ("raid-build", "raid-replace", "raid-remove")     # these ask for the password again
+JOBS = [("regnas-backup", "Settings backup", "Saves every app's settings to Storage. All apps pause for about a minute.", True),
+        ("apt-daily-upgrade", "Security updates", "Installs security fixes by itself.", False),
+        ("fstrim", "SSD clean-up", "Keeps SSDs fast.", False)]
+NAMES = {"files": ("Files", "Web file manager"), "home": ("Home screen", "The start page of this server"), "ntfy": ("Alerts", "Sends messages to your phone"),
+         "openspeedtest": ("OpenSpeedTest", "Speed test inside your home"), "portainer": ("Portainer", "Docker manager"), "wud": ("Docker Updates", "Looks for app updates")}
+KINDS = ["apps", "drives", "system", "backups", "updates"]
+lock = threading.RLock()
+sessions, failures, tasks = {}, {}, []   # tasks: newest first
+cache = {}
+
+
+def run(*cmd, timeout=20):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 99, "", str(e))
+
+
+def read_json(path, empty):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+
+
+def write_json(path, data, mode=0o644):
+    tmp = path.with_suffix(".tmp")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    tmp.replace(path)
+
+
+def cached(key, seconds, make):
+    with lock:
+        at, value = cache.get(key, (0, None))
+    if time.monotonic() - at > seconds or not at:
+        value = make()
+        with lock:
+            cache[key] = (time.monotonic(), value)
+    return value
+
+
+# ---------- sign-in ----------
+def password_ok(text):
+    p = read_json(ETC / "password.json", None)
+    if not p:
+        return False
+    h = hashlib.scrypt(text.encode(), salt=bytes.fromhex(p["salt"]), n=2**15, r=8, p=1, maxmem=2**26).hex()
+    return hmac.compare_digest(h, p["hash"])
+
+
+def starting_password():
+    """True while the password from the installer is still in use. Until it is changed, nothing else is possible."""
+    return bool(read_json(ETC / "password.json", {}).get("first"))
+
+
+def password_stamp():
+    try:
+        return (ETC / "password.json").stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def blocked(ip):
+    """Seconds this address, or everybody after many wrong tries, has to wait. 0 also counts this try as a wrong one,
+    in the same step, so many tries at once don't slip through."""
+    now = time.time()
+    with lock:
+        for k in list(failures):
+            failures[k] = [t for t in failures[k] if now - t < 600]
+            if not failures[k]:
+                del failures[k]
+        mine, everyone = failures.get(ip, []), sorted(t for v in failures.values() for t in v)
+        if len(mine) >= 5:
+            return int(600 - (now - mine[-5])) + 1
+        if len(everyone) >= 25:
+            return int(600 - (now - everyone[-25])) + 1
+        failures.setdefault(ip, []).append(now)
+        return 0
+
+
+def tidy(now):
+    for k in [k for k, s in sessions.items() if now - s["seen"] > (KEEP if s["keep"] else IDLE) or now - s["start"] > (KEEP if s["keep"] else LONGEST) or s["stamp"] != password_stamp()]:
+        del sessions[k]
+
+
+def keep_sessions():
+    """Sessions of devices that stay signed in survive a restart. Only a hash of each token is written."""
+    write_json(ETC / "sessions.json", {k: s for k, s in sessions.items() if s["keep"]}, 0o600)
+
+
+def new_session(ip, keep):
+    token, now = secrets.token_urlsafe(32), time.time()
+    with lock:
+        failures.pop(ip, None)
+        tidy(now)
+        sessions[hashlib.sha256(token.encode()).hexdigest()] = {"start": now, "seen": now, "stamp": password_stamp(), "keep": keep, "ip": ip}
+        if keep:
+            keep_sessions()
+    return token
+
+
+def session(token, active):
+    now = time.time()
+    with lock:
+        tidy(now)
+        s = sessions.get(hashlib.sha256((token or "").encode()).hexdigest())
+        if s and active:
+            s["seen"] = now
+        return s
+
+
+# ---------- what the page shows ----------
+def seconds(v):
+    m = re.match(r"@(\d+)", v or "")
+    return int(m[1]) if m else 0
+
+
+def jobs():
+    show = run("systemctl", "show", "-p", "Id,Result,ExecMainExitTimestamp,ActiveState", "--timestamp=unix", *(u + ".service" for u, *_ in JOBS)).stdout
+    info = {d.get("Id", "").removesuffix(".service"): d for b in show.split("\n\n") for d in [dict(x.split("=", 1) for x in b.splitlines() if "=" in x)]}
+    try:
+        timers = {t["unit"].removesuffix(".timer"): t for t in json.loads(run("systemctl", "list-timers", "--all", "--output=json").stdout)}
+    except (ValueError, KeyError, TypeError):
+        timers = {}
+    out = []
+    for u, name, about, ask in JOBS:
+        d, t = info.get(u, {}), timers.get(u, {})
+        ended = seconds(d.get("ExecMainExitTimestamp"))
+        out.append({"unit": u, "name": name, "about": about, "ask": ask, "running": d.get("ActiveState") in ("active", "activating"), "ok": d.get("Result") == "success" if ended else None,
+                    "last": ended or (t.get("last") or 0) // 1000000, "next": (t.get("next") or 0) // 1000000, "timer": bool(t)})
+    return out
+
+
+def containers():
+    out = {}
+    for line in run("docker", "ps", "-a", "--format", '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Label "com.docker.compose.project"}}').stdout.splitlines():
+        name, state, status, project = line.split("\t")
+        if project:
+            out.setdefault(project, []).append({"name": name, "state": state, "status": status})
+    return out
+
+
+def stopped():
+    return set(read_json(VAR / "stopped.json", []))
+
+
+def set_stopped(project, on):
+    with lock:
+        s = stopped()
+        if (project in s) != on:
+            write_json(VAR / "stopped.json", sorted(s | {project} if on else s - {project}))
+
+
+def apps(h):
+    use = {c["name"]: c for c in h.get("containers") or []}
+    fresh = set((h.get("slow") or {}).get("app_updates") or [])
+    with lock:  # looked up before the containers, so an app that is only just stopping isn't taken for a running one
+        busy = {t["target"] for t in tasks if t["end"] is None}
+        off, out = stopped(), []
+    for p, cs in containers().items():
+        up = [c for c in cs if c["state"] == "running"]
+        bad = [c for c in cs if c["state"] in ("restarting", "dead") or "unhealthy" in c["status"]]
+        if up and p in off and p not in busy and len(up) == len(cs):  # started again somewhere else
+            set_stopped(p, False)
+        name, about = NAMES.get(p, (p.replace("-", " ").title(), "Installed app"))
+        used = [use[c["name"]] for c in cs if c["name"] in use]
+        out.append({"id": p, "name": name, "about": about, "containers": [c["name"] for c in cs], "up": len(up), "all": len(cs), "chosen": p in off,
+                    "state": "bad" if bad else "stopped" if not up else "partly" if len(up) < len(cs) else "starting" if any("starting" in c["status"] for c in cs) else "running",
+                    "cpu": round(sum(c.get("cpu") or 0 for c in used), 1), "mem": sum(c.get("mem") or 0 for c in used), "update": any(c["name"] in fresh for c in cs)})
+    return sorted(out, key=lambda a: a["name"].lower())
+
+
+def packages():
+    out = []
+    for x in run("apt", "list", "--upgradable", timeout=60).stdout.splitlines():
+        m = re.match(r"([^/\s]+)/(\S+) (\S+) \S+ \[upgradable from: ([^\]]+)\]", x)
+        if m:
+            out.append({"name": m[1], "new": m[3], "old": m[4], "security": "-security" in m[2]})
+    return out
+
+
+def backups():
+    try:
+        f = sorted(BACKUPS.glob("regnas-*.tar.zst"), key=lambda p: p.stat().st_mtime, reverse=True)
+        return [{"name": p.name, "at": int(p.stat().st_mtime), "size": p.stat().st_size} for p in f]
+    except OSError:
+        return []
+
+
+def phone():
+    """What to fill in on a phone to get the alerts."""
+    try:
+        return {"topic": (Path("/etc/regnas-control/topic")).read_text().strip(), "url": re.search(r"NTFY_BASE_URL=(\S+)", Path("/opt/stacks/ntfy/.env").read_text())[1]}
+    except (OSError, TypeError):
+        return {"topic": "", "url": ""}
+
+
+def everything():
+    h = read_json(HEALTH, {})
+    a = read_json(VAR / "alerts.json", {})
+    try:
+        held = sum(1 for _ in open(VAR / "held.jsonl", encoding="utf-8"))
+    except OSError:
+        held = 0
+    slow = h.get("slow") or {}
+    with lock:
+        t = [{k: x[k] for k in ("id", "title", "kind", "target", "at", "end", "ok")} for x in tasks[:8]]
+    return {"now": int(time.time()), "health_age": int(time.time() - h.get("at", 0)), "jobs": jobs(), "apps": apps(h), "packages": cached("packages", 300, packages), "backups": backups(),
+            "reboot": Path("/run/reboot-required").exists(), "app_updates_known": slow.get("app_updates") is not None, "machine": h.get("machine") or {}, "drives": h.get("drives") or [], "raids": h.get("raids") or [],
+            "phone": phone(), "problems": h.get("problems") or [], "tasks": t, "held": held, "links": [{"name": a["name"], "url": a["url"]} for a in read_json(HOME / "apps.json", {}).get("apps", []) if "{host}" in a.get("url", "")], "secure": read_json(HEALTH.with_name("trusted-host.json"), {}).get("ports", {}), "alerts": {"off": a.get("off", []), "quiet": {"on": False, "from": "22:00", "to": "07:00", "urgent": True, **a.get("quiet", {})}}}
+
+
+# ---------- actions ----------
+class No(Exception):
+    """The request can't be done now; the text is shown to the user."""
+
+
+def admin(command, data=None, timeout=65):
+    """Shared folders, security and remote access: done by regnas-control-admin, outside this closed-in service."""
+    try:
+        r = subprocess.run(["systemd-run", "--pipe", "--wait", "--collect", "--quiet", RAID if command.startswith("raid") else ADMIN, command], input=json.dumps(data or {}), capture_output=True, text=True, errors="replace", timeout=timeout)
+        d = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        print(command, "failed:", type(e).__name__, flush=True)
+        raise No("The server gave no answer. See the regnas-control log.")
+    if not d.pop("ok"):
+        raise No(d["text"])
+    return d
+
+
+# ---------- terminal ----------
+def systemd():
+    m = re.search(r"systemd (\d+)", run("systemctl", "--version").stdout)
+    return int(m[1]) if m else 0
+
+
+class Terminal:
+    """One command prompt for the owner's account. It keeps running when the page is closed, so work isn't lost, and
+    shows its last output when the page is opened again. Two open pages see the same prompt."""
+
+    def __init__(self, cols, rows):
+        self.master, slave = os.openpty()
+        self.size(cols, rows)
+        user = pwd.getpwnam("admin")
+        self.unit = f"regnas-terminal-{time.time_ns() // 1000000}"
+        try:
+            self.proc = subprocess.Popen(["setsid", "-c", "systemd-run", "--pty", "--quiet", "--collect", *(["--background="] if systemd() > 255 else []), "--unit", self.unit, f"--uid={user.pw_uid}", f"--gid={user.pw_gid}", "-p", "PAMName=login", "-p", "SendSIGHUP=yes", "-p", "TimeoutStopSec=5", f"--working-directory={user.pw_dir}",
+                                          "-E", "TERM=xterm-256color", "-E", "COLORTERM=truecolor", "-E", "LANG=C.UTF-8", "-E", f"SHELL={user.pw_shell}", "--", user.pw_shell, "-l"],
+                                         stdin=slave, stdout=slave, stderr=slave, env={**os.environ, "TERM": "xterm-256color"})
+        finally:
+            os.close(slave)
+        self.past, self.length, self.viewers, self.over, self.left = collections.deque(), 0, {}, False, time.time()
+        self.writing = threading.Lock()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def size(self, cols, rows):
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", max(2, min(int(rows), 300)), max(10, min(int(cols), 500)), 0, 0))
+
+    def read(self):
+        while True:
+            try:
+                data = os.read(self.master, 65536)
+            except OSError:
+                data = b""
+            with lock:
+                if not data:
+                    self.over = True
+                self.past.append(data)
+                self.length += len(data)
+                while self.length > 300000 and len(self.past) > 1:
+                    self.length -= len(self.past.popleft())
+                for wake, queue in self.viewers.items():
+                    queue.append(data)
+                    try:
+                        os.write(wake, b"x")
+                    except OSError:
+                        pass  # it already has plenty of wake-ups waiting
+            if not data:
+                break
+        self.proc.wait()
+        with self.writing:
+            os.close(self.master)
+            self.master = None
+
+    def write(self, data):
+        with self.writing:
+            while data and self.master is not None and not self.over:
+                if not select.select([], [self.master], [], 5)[1]:
+                    return  # nothing is reading: drop the text rather than hang
+                data = data[os.write(self.master, data[:1024]):]
+
+    def close(self):
+        run("systemctl", "stop", self.unit + ".service")
+        if self.proc.poll() is None:
+            self.proc.terminate()
+
+
+terminal = None
+
+
+def get_terminal(cols, rows, fresh):
+    global terminal
+    with lock:
+        old = terminal
+        if old is None or old.over or fresh:
+            terminal = Terminal(cols, rows)
+        if old and fresh and not old.over:
+            threading.Thread(target=old.close, daemon=True).start()
+        return terminal
+
+
+def frame(kind, data):
+    n = len(data)
+    return bytes([0x80 | kind]) + (bytes([n]) if n < 126 else struct.pack("!BH", 126, n) if n < 65536 else struct.pack("!BQ", 127, n)) + data
+
+
+class Frames:
+    """Reads the browser's web socket messages out of a stream of bytes."""
+
+    def __init__(self):
+        self.raw, self.parts = bytearray(), bytearray()
+
+    def add(self, data):
+        self.raw += data
+        while len(self.raw) >= 2:
+            first, second = self.raw[0], self.raw[1]
+            n, at = second & 127, 2
+            if n > 125:
+                size = 2 if n == 126 else 8
+                if len(self.raw) < 2 + size:
+                    return
+                n, at = int.from_bytes(self.raw[2:2 + size], "big"), 2 + size
+            if not second & 128 or first & 0x70 or n + len(self.parts) > 1 << 20:
+                raise ValueError("bad web socket message")
+            if len(self.raw) < at + 4 + n:
+                return
+            mask, body = self.raw[at:at + 4], self.raw[at + 4:at + 4 + n]
+            del self.raw[:at + 4 + n]
+            body = (int.from_bytes(body, "big") ^ int.from_bytes((bytes(mask) * (n // 4 + 1))[:n], "big")).to_bytes(n, "big")
+            kind = first & 15
+            if kind >= 8:
+                yield kind, body
+                continue
+            self.parts += body
+            if first & 128:
+                whole, self.parts = bytes(self.parts), bytearray()
+                yield 1, whole
+
+
+def talk(conn, token, term):
+    """Carries keys and screen output between one page and the terminal until either side ends or the sign-in runs out."""
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_w, False)
+    os.set_blocking(wake_r, False)
+    queue, frames, checked = collections.deque(), Frames(), time.monotonic()
+    with lock:
+        past = b"".join(term.past)
+        term.viewers[wake_w] = queue
+        over = term.over
+    try:
+        conn.settimeout(20)
+        conn.sendall(frame(2, past) + frame(1, b'{"ready":true}'))
+        while True:
+            if over:
+                conn.sendall(frame(1, b'{"over":true}') + frame(8, struct.pack("!H", 1000)))
+                return
+            ready = [conn] if conn.pending() else select.select([conn, wake_r], [], [], 20)[0]
+            if time.monotonic() - checked > 15:
+                checked = time.monotonic()
+                if not session(token, False):
+                    conn.sendall(frame(8, struct.pack("!H", 4001)))
+                    return
+                conn.sendall(frame(9, b""))
+            if wake_r in ready:
+                os.read(wake_r, 65536)
+                with lock:
+                    data, over = b"".join(queue), term.over
+                    queue.clear()
+                if data:
+                    conn.sendall(frame(2, data))
+            if conn in ready:
+                data = conn.recv(65536)
+                if not data:
+                    return
+                for kind, body in frames.add(data):
+                    if kind == 8:
+                        conn.sendall(frame(8, body[:2]))
+                        return
+                    if kind == 9:
+                        conn.sendall(frame(10, body))
+                    if kind != 1:
+                        continue
+                    m = json.loads(body)
+                    if not session(token, "keys" in m):
+                        conn.sendall(frame(8, struct.pack("!H", 4001)))
+                        return
+                    if isinstance(m.get("keys"), str):
+                        term.write(m["keys"].encode("utf-8", "replace"))
+                    elif "cols" in m:
+                        term.size(m["cols"], m["rows"])
+    finally:
+        with lock:
+            term.viewers.pop(wake_w, None)
+            term.left = time.time()
+        os.close(wake_r)
+        os.close(wake_w)
+
+
+def job_running(*units):
+    return any(run("systemctl", "is-active", u + ".service").stdout.strip() in ("active", "activating") for u in units)
+
+
+def start_task(kind, title, target, *cmd, timeout=7200):
+    with lock:
+        if any(t["end"] is None for t in tasks):
+            raise No("Something else is still running. Wait until it is finished.")
+        if job_running("regnas-backup"):
+            raise No("The settings backup is running and has paused the apps. Try again in a minute.")
+        t = {"id": f"regnas-task-{time.time_ns() // 1000000}", "title": title, "kind": kind, "target": target, "at": int(time.time()), "end": None, "ok": None}
+        tasks.insert(0, t)
+        del tasks[30:]
+
+    def work():
+        r = run("systemd-run", "--wait", "--collect", "--quiet", "--unit", t["id"], "-p", "Nice=5", TASK, *cmd, timeout=timeout)
+        if r.returncode and r.stderr.strip():
+            print(title, "->", r.stderr.strip()[-300:], flush=True)
+        if kind == "app":
+            verb, project = cmd[0], cmd[1]
+            if verb == "stop" and r.returncode:
+                set_stopped(project, False)
+            elif verb != "stop" and not r.returncode:
+                set_stopped(project, False)
+        with lock:
+            cache.pop("packages", None)
+            cache.pop("raid", None)
+            t.update(end=int(time.time()), ok=r.returncode == 0)
+    if kind == "app" and cmd[0] == "stop":
+        set_stopped(target, True)   # before it stops, so no alert goes out
+    threading.Thread(target=work, daemon=True).start()
+    return t["id"]
+
+
+def dpkg_busy():
+    try:
+        with open("/var/lib/dpkg/lock-frontend", "rb") as f:
+            fcntl.lockf(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+
+
+def act(d):
+    what, target = d.get("action"), d.get("target")
+    if what == "job":
+        j = next((x for x in JOBS if x[0] == target), None)
+        if not j:
+            raise No("Unknown job.")
+        if job_running(target):
+            raise No("It is already running.")
+        if any(t["end"] is None for t in tasks):
+            raise No("Something else is still running. Wait until it is finished.")
+        r = run("systemctl", "start", "--no-block", target + ".service")
+        if r.returncode:
+            raise No("It could not be started: " + r.stderr.strip()[-200:])
+        return j[1] + " started"
+    if what in ("start", "stop", "restart", "update"):
+        known = containers()
+        if target not in known:
+            raise No("That app was not found.")
+        name = NAMES.get(target, (target,))[0]
+        if what == "update" and target in stopped():
+            raise No(f"{name} is stopped. Start it before you update it.")
+        start_task("app", {"start": "Starting ", "stop": "Stopping ", "restart": "Restarting ", "update": "Updating "}[what] + name, target, what, target)
+        return "Started"
+    if what == "update-all":
+        todo = [a["id"] for a in apps(read_json(HEALTH, {})) if a["update"] and not a["chosen"]]
+        if not todo:
+            raise No("There are no app updates waiting.")
+        start_task("updates", f"Updating {len(todo)} app{'s' if len(todo) > 1 else ''}", "", "update", *todo)
+        return "Started"
+    if what in ("check", "system"):
+        start_task("system", "Checking for updates" if what == "check" else "Installing system updates", "", what)
+        return "Started"
+    if what in ("reboot", "poweroff"):
+        if any(t["end"] is None for t in tasks) or dpkg_busy():
+            raise No("Updates or another job are still running. Wait until they are finished.")
+        if job_running("regnas-backup", "apt-daily-upgrade"):
+            raise No("A nightly job is still running. Wait until it is finished.")
+        threading.Timer(2, lambda: print("power:", what, run(*POWER, what).returncode, flush=True)).start()
+        return "The server is restarting" if what == "reboot" else "The server is shutting down"
+    if what == "alerts":
+        q, off = d.get("quiet") or {}, d.get("off")
+        if not isinstance(off, list) or any(k not in KINDS for k in off) or any(not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(q.get(k))) for k in ("from", "to")):
+            raise No("Those settings are not valid.")
+        with lock:
+            write_json(VAR / "alerts.json", {"off": sorted(set(off)), "quiet": {"on": bool(q.get("on")), "from": q["from"], "to": q["to"], "urgent": bool(q.get("urgent"))}})
+        return "Saved"
+    if what in ERASE:
+        given = {k: v for k, v in d.items() if k not in ("action", "password")}
+        r = given.get("uuid") and next((r["name"] for r in admin("raid")["arrays"] if r["uuid"] == given["uuid"]), None)
+        title = {"raid-build": f"Setting up {str(given.get('name'))[:16]}", "raid-replace": f"Adding a drive to {r}", "raid-remove": f"Removing {r}"}[what]
+        start_task("raid", title, r or "", what, json.dumps(given), timeout=5 * 86400)  # copying the files of full drives can take a day
+        return title
+    if what in CHANGES:
+        text = admin(what, {k: v for k, v in d.items() if k != "action"})["text"]
+        with lock:
+            for k in INFO:
+                cache.pop(k, None)
+        return text
+    if what == "signout-all":
+        with lock:
+            sessions.clear()
+            keep_sessions()
+        return "Every device is signed out"
+    if what == "test":
+        if run(NOTIFY, "--test").returncode:
+            raise No("The Alerts app did not take the message. Is it running?")
+        return "Test sent. It should reach your phone in a few seconds."
+    raise No("Unknown action.")
+
+
+def log_of(q):
+    kind, name = q.get("kind", [""])[0], q.get("name", [""])[0]
+    if kind == "job" and name in [j[0] for j in JOBS]:
+        return run("journalctl", "-u", name + ".service", "-n", "150", "--no-pager", "-o", "short-iso", "--no-hostname").stdout
+    if kind == "task" and any(t["id"] == name for t in tasks):
+        return run("journalctl", "-u", name + ".service", "-n", "300", "--no-pager", "-o", "cat").stdout
+    if kind == "app" and any(c["name"] == name for cs in containers().values() for c in cs):
+        r = subprocess.run(["docker", "logs", "--tail", "200", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=20)
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", r.stdout)
+    return None
+
+
+# ---------- web ----------
+def names():
+    """Addresses this page may be opened with. Anything else is another web site pointing here."""
+    n = {"localhost", "127.0.0.1", socket.gethostname(), socket.gethostname() + ".local", socket.gethostname() + ".lan"}
+    n |= {a for a in run("hostname", "-I").stdout.split()}
+    try:
+        n.add(json.loads(run("tailscale", "status", "--json").stdout)["Self"]["DNSName"].rstrip("."))
+    except (ValueError, KeyError, TypeError):
+        pass
+    return {x.lower() for x in n if x}
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = 30
+    protocol_version = "HTTP/1.1"
+    server_version, sys_version = "regnas", ""
+
+    def send(self, code, body, ctype="application/json", extra=(), nonce="", loose=False):
+        body = json.dumps(body).encode() if not isinstance(body, bytes) else body
+        # the terminal's display writes its own styles, so that one page is allowed to
+        host = self.headers.get("Host", "")
+        scripts, styles, connect = (f"'nonce-{nonce}' 'self'", "'self' 'unsafe-inline'", f"'self' wss://{host}") if loose else (f"'nonce-{nonce}'",) * 2 + ("'self'",)
+        policy = f"default-src 'none'; script-src {scripts}; style-src {styles}; img-src 'self'; connect-src {connect}; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+        self.send_response(code)
+        for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"), ("X-Frame-Options", "DENY"),
+                     ("Content-Security-Policy", policy), *extra):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def host_ok(self):
+        try:
+            return (urlparse("//" + self.headers.get("Host", "")).hostname or "").lower() in cached("names", 300, names)
+        except ValueError:
+            return False
+
+    def who(self):
+        """The address and the kind of device, for the log. Devices away from home can share one home address."""
+        ua = self.headers.get("User-Agent", "")
+        return self.client_address[0] + next((f" ({n})" for k, n in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows PC"), ("Macintosh", "Mac"), ("Linux", "Linux")) if k in ua), "")
+
+    def token(self):
+        m = re.search(r"(?:^|;\s*)__Host-regnas=([\w-]+)", self.headers.get("Cookie", ""))
+        return m[1] if m else ""
+
+    def signed_in(self):
+        return session(self.token(), self.headers.get("X-Idle") != "1")
+
+    def answer(self, work):
+        try:
+            if not self.host_ok():
+                self.close_connection = True
+                return self.send(403, {"text": "Unknown address"})
+            work()
+        except (BrokenPipeError, ConnectionResetError, ssl.SSLError, TimeoutError):
+            self.close_connection = True
+        except No as e:
+            self.send(409, {"text": str(e)})
+        except Exception as e:
+            print("request failed:", self.path.split("?")[0], repr(e), flush=True)
+            self.close_connection = True
+            self.send(500, {"text": "Something went wrong. See the regnas-control log."})
+
+    def do_GET(self):
+        self.answer(self.get)
+
+    def do_POST(self):
+        self.answer(self.post)
+
+    def get(self):
+        u = urlparse(self.path)
+        if u.path == "/":
+            nonce = secrets.token_urlsafe(16)
+            return self.send(200, (HOME / "control/control.html").read_bytes().replace(b"__NONCE__", nonce.encode()), "text/html; charset=utf-8", nonce=nonce)
+        if u.path == "/wallpaper.jpg" and (HOME / "static/wallpaper.jpg").is_file():
+            return self.send(200, (HOME / "static/wallpaper.jpg").read_bytes(), "image/jpeg")
+        if u.path == "/terminal":
+            nonce = secrets.token_urlsafe(16)
+            return self.send(200, (HOME / "control/terminal.html").read_bytes().replace(b"__NONCE__", nonce.encode()), "text/html; charset=utf-8", nonce=nonce, loose=True)
+        if u.path in FILES:
+            return self.send(200, (HOME / "control" / u.path[1:]).read_bytes(), FILES[u.path] + "; charset=utf-8")
+        if u.path not in ("/api/state", "/api/log", "/api/info", "/api/terminal"):
+            return self.send(404, {"text": "Not found"})
+        if not self.signed_in():
+            return self.send(401, {"text": "Sign in", "ready": password_stamp() != 0})
+        if starting_password():
+            return self.send(403, {"text": "Choose your own password first.", "change": True})
+        if u.path == "/api/state":
+            return self.send(200, everything())
+        if u.path == "/api/info":
+            what = parse_qs(u.query).get("what", [""])[0]
+            if what not in INFO:
+                return self.send(404, {"text": "Not found"})
+            return self.send(200, cached(what, 8, lambda: admin(what)))
+        if u.path == "/api/terminal":
+            return self.terminal(parse_qs(u.query))
+        text = log_of(parse_qs(u.query))
+        return self.send(404 if text is None else 200, {"text": "No such log" if text is None else text[-60000:]})
+
+    def terminal(self, q):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if self.headers.get("Origin", "") != "https://" + self.headers.get("Host", "") or self.headers.get("Upgrade", "").lower() != "websocket" or not key:
+            return self.send(403, {"text": "Not allowed"})
+        try:
+            cols, rows = int(q["cols"][0]), int(q["rows"][0])
+        except (KeyError, ValueError):
+            cols, rows = 80, 24
+        self.close_connection = True
+        term = get_terminal(cols, rows, q.get("new") == ["1"])
+        term.size(cols, rows)
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode())
+        self.end_headers()
+        self.wfile.flush()
+        print(f"{self.who()}: terminal opened", flush=True)
+        try:
+            talk(self.connection, self.token(), term)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass  # the page went away or sent nonsense
+        print(f"{self.who()}: terminal closed", flush=True)
+
+    def post(self):
+        size = self.headers.get("Content-Length", "")
+        if not size.isdecimal() or int(size) > 4000 or self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return self.send(413, {"text": "Too much text"})
+        raw = self.rfile.read(int(size))
+        if self.headers.get("Origin", "") != "https://" + self.headers.get("Host", "") or self.headers.get("X-RegNAS") != "control" or self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+            return self.send(403, {"text": "Not allowed"})
+        try:
+            d = json.loads(raw)
+            assert isinstance(d, dict)
+        except (ValueError, AssertionError):
+            return self.send(400, {"text": "Bad request"})
+        ip = self.client_address[0]
+        if self.path == "/api/login":
+            return self.login(ip, d)
+        if not self.signed_in():
+            return self.send(401, {"text": "Sign in", "ready": password_stamp() != 0})
+        if self.path == "/api/logout":
+            with lock:
+                sessions.pop(hashlib.sha256(self.token().encode()).hexdigest(), None)
+                keep_sessions()
+            return self.send(200, {"text": "Signed out"}, extra=[("Set-Cookie", "__Host-regnas=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0")])
+        if self.path == "/api/password":
+            return self.password(ip, d)
+        if starting_password():
+            return self.send(403, {"text": "Choose your own password first.", "change": True})
+        if self.path != "/api/do":
+            return self.send(404, {"text": "Not found"})
+        if d.get("action") in ERASE:
+            wait = blocked(ip)
+            if wait:
+                return self.send(429, {"text": f"Too many wrong passwords. Try again in {wait // 60 + 1} minutes."})
+            if not isinstance(d.get("password"), str) or not password_ok(d["password"]):
+                print(f"{self.who()}: wrong password", flush=True)
+                time.sleep(1)
+                return self.send(409, {"text": "That Control Panel password is not right. Nothing was changed."})
+            with lock:
+                failures.pop(ip, None)
+        text = act(d)
+        print(f"{self.who()}: {d.get('action')} {d.get('target') or d.get('name') or ''}".strip(), flush=True)
+        self.send(200, {"text": text})
+
+    def login(self, ip, d):
+        stamp = password_stamp()
+        if not stamp:
+            return self.send(409, {"text": "No password has been set yet."})
+        wait = blocked(ip)
+        if wait:
+            return self.send(429, {"text": f"Too many wrong passwords. Try again in {wait // 60 + 1} minutes."})
+        if not isinstance(d.get("password"), str) or not password_ok(d["password"]) or str(d.get("user", "")).strip().lower() != "admin":
+            print(f"{self.who()}: wrong password", flush=True)
+            time.sleep(1)
+            return self.send(401, {"text": "That name or password is not right."})
+        self.welcome(ip, d.get("keep") is True, "Welcome", "signed in")
+
+    def welcome(self, ip, keep, text, note):
+        token = new_session(ip, keep)
+        print(f"{self.who()}: {note}", flush=True)
+        self.send(200, {"text": text}, extra=[("Set-Cookie", f"__Host-regnas={token}; Path=/; Secure; HttpOnly; SameSite=Strict" + (f"; Max-Age={KEEP}" if keep else ""))])
+
+    def password(self, ip, d):
+        """A new password, for this panel and everything else at once. It asks for the old one, and signs every other device out."""
+        new, keep = d.get("new"), session(self.token(), True)["keep"]
+        if not isinstance(new, str) or not 12 <= len(new) <= 64 or not new.isprintable():
+            raise No("Use 12 to 64 characters.")
+        wait = blocked(ip)
+        if wait:
+            return self.send(429, {"text": f"Too many wrong passwords. Try again in {wait // 60 + 1} minutes."})
+        if not isinstance(d.get("password"), str) or not password_ok(d["password"]):
+            print(f"{self.who()}: wrong password", flush=True)
+            time.sleep(1)
+            return self.send(409, {"text": "The current password is not right."})
+        if new == d["password"]:
+            raise No("Choose a password that is different from the current one.")
+        kept = admin("password-all", {"new": new, "old": d["password"]}, 120)["kept"]
+        self.welcome(ip, keep, "The password is changed everywhere." if not kept else "The password is changed, but these still use the old one: " + ", ".join(kept) + ".", "changed the password")
+
+    def log_message(self, *a):
+        pass
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # broken connections and browsers that reject the certificate
+
+
+def addresses():
+    """The IPv4 addresses of the real network ports and Tailscale, without Docker's inside networks."""
+    try:
+        main = [r["dev"] for r in json.loads(run("ip", "-j", "-4", "route", "show", "default").stdout)]
+        return {a["local"] for i in json.loads(run("ip", "-j", "-4", "addr").stdout) if i["ifname"] in (*main, "tailscale0") or os.path.exists(f"/sys/class/net/{i['ifname']}/device") for a in i.get("addr_info", [])}
+    except (ValueError, KeyError):
+        return set()
+
+
+def certificate(ctx):
+    """A certificate made here, renewed before it runs out or when a name or address is missing. iPhones want every
+    name listed, the "server" purpose and less than 398 days."""
+    crt, key = ETC / "cert.pem", ETC / "key.pem"
+    host = socket.gethostname()
+    want = {f"DNS:{host}", f"DNS:{host}.local", f"DNS:{host}.lan"} | {f"IP:{a}" for a in addresses()}
+    try:
+        want.add("DNS:" + json.loads(run("tailscale", "status", "--json").stdout)["Self"]["DNSName"].rstrip("."))
+    except (ValueError, KeyError, TypeError):
+        pass
+    have = run("openssl", "x509", "-in", str(crt), "-noout", "-ext", "subjectAltName,extendedKeyUsage").stdout if crt.exists() and key.exists() else ""
+    listed = {x.strip().replace("IP Address:", "IP:") for x in re.split(r"[,\n]", have)}
+    if not want <= listed or "Web Server" not in have or run("openssl", "x509", "-in", str(crt), "-noout", "-checkend", str(30 * 86400)).returncode:
+        conf = VAR / "cert.cnf"
+        conf.write_text("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nO=REGTeches\nCN=" + host + "\n[ext]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=" + ",".join(sorted(want)) + "\n")
+        new = [p.with_suffix(".new") for p in (crt, key)]
+        r = run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "397", "-config", str(conf), "-keyout", str(new[1]), "-out", str(new[0]))
+        conf.unlink()
+        if r.returncode:
+            raise SystemExit("certificate not made: " + r.stderr[-300:])
+        new[1].chmod(0o600)
+        new[1].replace(key)
+        new[0].replace(crt)
+        print("new certificate for", ", ".join(sorted(want)), flush=True)
+    ctx.load_cert_chain(crt, key)
+
+
+real = {"name": "", "ctx": None, "warned": 0.0}
+
+
+def tailnet_certificate():
+    """The certificate every browser trusts, for the server's Tailscale name. Tailscale gets it from Let's Encrypt when
+    HTTPS is on in the Tailscale account, and hands out a new one here once less than 30 days are left."""
+    try:
+        name = (json.loads(run("tailscale", "status", "--json").stdout).get("CertDomains") or [""])[0]
+    except (ValueError, AttributeError):
+        name = ""
+    if not re.fullmatch(r"[a-z0-9.-]+\.ts\.net", name):
+        return  # Tailscale is off or HTTPS isn't switched on: keep what there is
+    crt, key = ETC / f"{name}.crt", ETC / f"{name}.key"
+    before = crt.read_bytes() if crt.exists() else b""
+    r = run("tailscale", "cert", "--min-validity", "720h", "--cert-file", str(crt), "--key-file", str(key), name, timeout=180)
+    if r.returncode:
+        print("Tailscale certificate not renewed:", r.stderr.strip()[-300:], flush=True)
+        if crt.exists() and run("openssl", "x509", "-in", str(crt), "-noout", "-checkend", str(14 * 86400)).returncode and time.time() - real["warned"] > 3 * 86400:
+            real["warned"] = time.time()
+            run(NOTIFY, "system", "default", "warning", socket.gethostname() + ": The certificate can't be renewed", "In less than two weeks browsers will warn about the Control Panel's Tailscale address. See the regnas-control log.")
+    if not crt.exists() or not key.exists():
+        return
+    key.chmod(0o600)
+    if real["ctx"] is None or real["name"] != name or crt.read_bytes() != before:
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        c.minimum_version = ssl.TLSVersion.TLSv1_2
+        c.load_cert_chain(crt, key)
+        real.update(name=name, ctx=c)
+        print("Tailscale certificate in use for", name, "until", run("openssl", "x509", "-in", str(crt), "-noout", "-enddate").stdout.strip().removeprefix("notAfter="), flush=True)
+    text = admin("certificate")["text"]  # Settings and Portainer use the same one
+    if text:
+        print(text, flush=True)
+
+
+def pick_certificate(sock, name, ctx):
+    if real["ctx"] is not None and (name or "").lower() == real["name"]:
+        sock.context = real["ctx"]
+
+
+def watch_apps():
+    """Gives an app its secure address soon after it is installed, and takes it away when the app is removed."""
+    seen, tries, due = None, 0, 0.0
+    while True:
+        time.sleep(3)
+        try:
+            at = HEALTH.with_name("containers.json").stat().st_mtime
+        except OSError:
+            continue
+        if at != seen:
+            seen, tries, due = at, 40, 0.0
+        if not tries or time.monotonic() < due or real["ctx"] is None:
+            continue
+        tries, due = tries - 1, time.monotonic() + 10
+        try:
+            d = admin("addresses")
+            if d["text"]:
+                print(d["text"], flush=True)
+            if not d["waiting"]:
+                tries = 0
+        except No as e:
+            print("secure addresses:", e, flush=True)
+
+
+def housekeeping(ctx):
+    n = 0
+    try:
+        tailnet_certificate()
+    except Exception as e:
+        print("Tailscale certificate failed:", repr(e), flush=True)
+    while True:
+        time.sleep(30)
+        n += 1
+        try:
+            run(NOTIFY, "--flush", timeout=60)
+            if stopped():
+                apps({})  # notices when one was started again somewhere else
+            if n % 20 == 0:
+                with lock:
+                    tidy(time.time())
+                    keep_sessions()
+            if terminal and not terminal.over and not terminal.viewers and time.time() - terminal.left > 12 * 3600:
+                terminal.close()  # forgotten
+            if n % 2880 == 0:
+                certificate(ctx)
+                tailnet_certificate()
+            elif n % 20 == 0 and real["ctx"] is None:
+                tailnet_certificate()  # Tailscale was not ready yet when this started
+        except (Exception, SystemExit) as e:
+            print("housekeeping failed:", repr(e), flush=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    ETC.mkdir(mode=0o700, exist_ok=True)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    certificate(context)
+    context.sni_callback = pick_certificate
+    for k, s in read_json(ETC / "sessions.json", {}).items():
+        sessions[k] = s
+    server = Server(("", PORT), Handler)
+    # the handshake happens in each connection's own thread, so one slow visitor can't block the rest
+    server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    threading.Thread(target=housekeeping, args=(context,), daemon=True).start()
+    threading.Thread(target=watch_apps, daemon=True).start()
+    print(f"Control Panel on port {PORT}", flush=True)
+    server.serve_forever()

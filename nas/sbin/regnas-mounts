@@ -1,0 +1,6 @@
+#!/bin/bash
+# REGTeches NAS - opens every data drive before the apps start (Ronald Goodchild)
+# The drives may be missing without stopping the server, so nothing else waits for them.
+awk '!/^[ \t]*#/ && $2 ~ /^\/srv\/[^\/]+$/ {print $2}' /etc/fstab | while read -r at; do
+  systemctl start "$(systemd-escape -p --suffix=mount "$at")" || echo "$at is not connected"; done
+exit 0

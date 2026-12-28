@@ -1,0 +1,6 @@
+#!/bin/bash
+# REGTeches NAS - phones need the server's address in every alert, and a router can change it (Ronald Goodchild)
+ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p'); [ -n "$ip" ] || exit 0
+f=/opt/stacks/ntfy/.env; [ "$(cat "$f" 2>/dev/null)" = "NTFY_BASE_URL=http://$ip:8090" ] && exit 0
+echo "NTFY_BASE_URL=http://$ip:8090" > "$f"; echo "the address is now $ip"
+docker compose --project-directory /opt/stacks/ntfy --progress quiet up -d

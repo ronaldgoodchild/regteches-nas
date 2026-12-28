@@ -1,0 +1,27 @@
+# REGTeches NAS - looks for app updates (Ronald Goodchild)
+name: wud
+services:
+  wud:
+    image: getwud/wud:latest
+    container_name: wud
+    restart: always
+    env_file: .env   # the sign-in, written by regnas-password
+    environment:
+      TZ: __TZ__
+      # check every morning at 8; alerts only, nothing is updated automatically
+      WUD_WATCHER_LOCAL_CRON: "0 8 * * *"
+      WUD_WATCHER_LOCAL_WATCHDIGESTDEFAULT: "true"
+      WUD_TRIGGER_NTFY_PHONE_URL: http://host.docker.internal:8090
+      WUD_TRIGGER_NTFY_PHONE_TOPIC: __TOPIC__-updates   # passed on by regnas-notify, which follows the Control Panel
+      WUD_TRIGGER_NTFY_PHONE_TAGS: package
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports:
+      - "3000:3000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - wud_data:/store
+    labels:
+      wud.watch.digest: "true"
+volumes:
+  wud_data:
+    name: wud_data

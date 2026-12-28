@@ -1,0 +1,25 @@
+#!/bin/bash
+# REGTeches - the longer jobs behind the server Control Panel (Ronald Goodchild)
+# Each runs as its own system job, so it finishes even if the Control Panel itself restarts.
+set -uo pipefail
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a LC_ALL=C.UTF-8
+APT="apt-get -q -y -o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+files(){ docker compose ls -a --format json | python3 -c 'import json,sys
+for x in json.load(sys.stdin):
+    if x["Name"]==sys.argv[1]: print(x["ConfigFiles"])' "$1"; }
+update(){
+  local list f args=() dir; list=$(files "$1"); [ -n "$list" ] || { echo "$1: not found"; return 1; }
+  IFS=, read -ra f <<< "$list"
+  for x in "${f[@]}"; do [ -f "$x" ] || { echo "$1 was set up in Portainer, so update it there."; return 1; }; args+=(-f "$x"); done
+  dir=$(dirname "${f[0]}"); echo "== $1"
+  (cd "$dir" && docker compose --progress plain -p "$1" "${args[@]}" pull 2>&1 | grep -E "Pulled|rror|denied" ; exit "${PIPESTATUS[0]}") || { echo "$1: the download failed, so nothing was changed"; return 1; }
+  (cd "$dir" && docker compose --progress plain -p "$1" "${args[@]}" up -d 2>&1 | tail -4; exit "${PIPESTATUS[0]}") || return 1
+}
+case "${1:-}" in
+  check) $APT update || exit 1; echo; echo "Asking Docker Updates to look again..."; docker restart wud >/dev/null 2>&1 || echo "Docker Updates is not running"; sleep 20; echo "Done.";;
+  system) $APT update && $APT upgrade || exit 1; echo; if [ -e /run/reboot-required ]; then echo "Done. A restart is needed to finish."; else echo "Done. No restart needed."; fi;;
+  start|stop|restart) docker compose --progress plain -p "$2" "$1" 2>&1; rc=$?; ((rc)) || echo "Done."; exit $rc;;
+  raid-build|raid-replace|raid-remove) exec /usr/local/sbin/regnas-raid "${1#raid-}" "$2";;
+  update) shift; bad=0; for p in "$@"; do update "$p" || bad=1; done; docker image prune -f | tail -1; docker restart wud >/dev/null 2>&1; ((bad)) && { echo "Not everything was updated."; exit 1; }; echo "Done.";;
+  *) echo "usage: check | system | start APP | stop APP | restart APP | update APP..."; exit 2;;
+esac

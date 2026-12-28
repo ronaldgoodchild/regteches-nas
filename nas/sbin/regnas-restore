@@ -1,0 +1,32 @@
+#!/bin/bash
+# REGTeches NAS - put a settings backup back (Ronald Goodchild)
+# Your files in Storage are never touched. The settings you have now are set aside, not deleted.
+set -uo pipefail
+((EUID)) && { echo "Run it as:  sudo regnas-restore"; exit 1; }
+exec 8>/run/regnas-raid.lock; flock -n 8 || { echo "A RAID job is still running. Try again when it is finished."; exit 1; }
+F=${1:-}
+if [ -z "$F" ]; then
+  mapfile -t L < <(ls -1t /srv/Storage/Backups/settings/regnas-*.tar.zst 2>/dev/null | head -14)
+  ((${#L[@]})) || { echo "There are no backups in /srv/Storage/Backups/settings."; exit 1; }
+  echo "Which backup do you want to put back?"; for i in "${!L[@]}"; do printf ' %2d) %s\n' $((i+1)) "$(date -r "${L[i]}" '+%A %B %d, %H:%M')"; done
+  read -rp "Number: " n; [[ $n =~ ^[0-9]+$ ]] && ((n>=1 && n<=${#L[@]})) || { echo "Nothing was changed."; exit 1; }; F=${L[n-1]}
+fi
+zstd -tq "$F" || { echo "That backup is damaged. Nothing was changed."; exit 1; }
+if [ "${2:-}" != --yes ]; then
+  echo; echo "All apps stop for a few minutes and go back to how they were in this backup, passwords included."
+  echo "Your files in Storage stay as they are."; read -rp 'Type RESTORE to go on: ' a; [ "$a" = RESTORE ] || { echo "Nothing was changed."; exit 1; }
+fi
+exec 9>/run/regnas-backup.lock; flock -n 9 || { echo "A backup is running. Try again when it is finished."; exit 1; }
+OLD=/var/lib/regnas-before-restore-$(date +%Y%m%d-%H%M%S)
+PARTS=(opt/stacks var/lib/docker/volumes etc/regnas-control var/lib/regnas-control etc/samba var/lib/samba/private)
+install -d -m 700 "$OLD/new" || exit 1
+echo "Unpacking..."; tar --numeric-owner --acls --xattrs -I zstd -xpf "$F" -C "$OLD/new" "${PARTS[@]}" || { rm -rf "${OLD:?}"; echo "The backup could not be read. Nothing was changed."; exit 1; }
+S=(regnas-control regnas-health regnas-containers regnas-installer smbd)
+echo "Stopping the apps..."; systemctl stop "${S[@]}"; systemctl stop docker.socket docker
+for p in "${PARTS[@]}"; do mkdir -p "$OLD/$(dirname "$p")"; mv "/$p" "$OLD/$p" && mv "$OLD/new/$p" "/$p" || { echo "STOPPED at /$p. The settings from before are in $OLD"; exit 1; }; done
+rm -rf "${OLD:?}/new"
+echo "Starting the apps..."; systemctl start docker "${S[@]}"
+bad=0; for p in $(cat /var/lib/regnas-control/running.txt); do f=/opt/stacks/$p/compose.yaml; [ -f "$f" ] && { docker compose --progress quiet -f "$f" up -d || bad=1; }; done
+((bad)) && echo "Not every app started. See Apps in the Control Panel."
+echo "DONE. The settings from before are in $OLD. Delete that folder when everything works."
+exit $bad

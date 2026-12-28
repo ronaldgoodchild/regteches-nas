@@ -1,0 +1,609 @@
+#!/usr/bin/python3 -B
+"""REGTeches - health collector for the server NOC window (Ronald Goodchild).
+
+Looks at containers, drives, services, backups, network and updates, and writes what it
+finds to health.json. It only reads; it never changes anything on the server.
+Problems that last a minute also go to the Alerts app, and again when they are solved.
+"""
+import http.client
+import json
+import os
+import re
+import socket
+import sqlite3
+import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+DIR = Path(os.environ.get("OUT_DIR", "/var/lib/regnas-home"))
+OUT = DIR / "health.json"
+STACKS = Path("/opt/stacks")
+MARK = "# Installed from the server App Store"
+EVERY = 10
+NOTIFY, CONTROL, PAGE = "/usr/local/sbin/regnas-notify", Path("/var/lib/regnas-control"), "http://%s/#noc"
+STEADY = 55                              # seconds a problem must last, or stay away, before a message goes out
+NAME = socket.gethostname()
+BACKUPS = Path("/srv/Storage/Backups/settings")
+PAUSED = Path("/run/regnas-raid-paused.json")  # apps the RAID page stops for a moment
+SERVICES = [("docker", "Docker"), ("smbd", "Shared folders"), ("ssh", "SSH"), ("tailscaled", "Tailscale"), ("ufw", "Firewall"), ("smartmontools", "Drive monitor"),
+            ("cockpit.socket", "Settings page"), ("regnas-control", "Control Panel"), ("regnas-containers", "Home screen icons"), ("regnas-installer", "App Store installer"),
+            ("regnas-backup.timer", "Backup schedule")]
+JOBS = [("regnas-backup", "Settings backup")]
+
+
+def run(*cmd, timeout=25):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 99, "", str(e))
+
+
+def read_json(path, empty):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return empty
+
+
+def data_drives():
+    """The system drive and every drive that the system opens under /srv at start-up. The RAID page can change that list."""
+    try:
+        tab = [x.split() for x in Path("/etc/fstab").read_text().splitlines() if not x.lstrip().startswith("#")]
+    except OSError:
+        tab = []
+    return {"/": "System drive", **{f[1]: f[1][5:] for f in tab if len(f) > 3 and re.fullmatch(r"/srv/[^/]+", f[1])}}
+
+
+def starter():
+    """True while Storage is still a folder on the system drive."""
+    return bool(re.search(r"(?m)^/var/lib/regnas-storage\s+/srv/Storage\s", word("/etc/fstab")))
+
+
+def word(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def raid_parts(md):
+    """The partitions in a RAID, such as sdb1: (name, still working)."""
+    out = []
+    for x in Path(f"/sys/block/{md}/md").glob("dev-*"):
+        part = os.path.basename(os.path.realpath(x / "block"))
+        out.append((part, "faulty" not in word(x / "state") and os.path.exists("/sys/class/block/" + part)))
+    return out
+
+
+def raids():
+    """The RAIDs behind the folders in /srv."""
+    out = []
+    for x in Path("/proc/1/mounts").read_text().splitlines():
+        dev, at = x.split()[:2]
+        if re.fullmatch(r"/dev/md\d+", dev) and re.fullmatch(r"/srv/[^/]+", at):
+            s, num = Path("/sys/block") / dev[5:] / "md", lambda t: int(t) if t.isdecimal() else 0
+            done, _, total = word(s / "sync_completed").partition(" / ")
+            want = num(word(s / "raid_disks"))
+            out.append({"name": at[5:], "dev": dev, "level": word(s / "level"), "degraded": num(word(s / "degraded")), "missing": max(0, want - sum(ok for _, ok in raid_parts(dev[5:]))), "action": word(s / "sync_action") or "idle",
+                        "percent": round(100 * num(done) / num(total)) if num(total) else 0, "mismatch": num(word(s / "mismatch_cnt"))})
+    return out
+
+
+def docker(path):
+    c = http.client.HTTPConnection("docker", timeout=8)
+    c.sock = socket.socket(socket.AF_UNIX)
+    c.sock.settimeout(8)
+    try:
+        c.sock.connect("/var/run/docker.sock")
+        c.request("GET", path)
+        r = c.getresponse()
+        data = json.loads(r.read() or "null")
+        return data if r.status < 300 else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        c.close()
+
+
+def stamp(text):
+    """Docker's date text to seconds, 0 for never."""
+    try:
+        t = datetime.fromisoformat(re.sub(r"\.\d+", "", text).replace("Z", "+00:00")).timestamp()
+        return int(t) if t > 0 else 0
+    except (ValueError, AttributeError):
+        return 0
+
+
+# ---------- slow checks, done now and then ----------
+def smart(path):
+    """Health of the physical drive behind a folder."""
+    src = run("findmnt", "-nro", "SOURCE", path).stdout.strip().split("[")[0]
+    disk = next((x.split()[0] for x in run("lsblk", "-snro", "NAME,TYPE", src).stdout.splitlines() if x.endswith(" disk")), "") if src else ""
+    if not disk:
+        return None
+    if src.startswith("/dev/md"):
+        return {"disk": src[5:], "model": "RAID"}  # its drives are looked at one by one
+    return smart_disk(disk)
+
+
+def raid_smart():
+    """Health of the drives inside a RAID, under the names the RAID page uses."""
+    names = {i: m["name"] for a in read_json(CONTROL / "raid.json", {}).values() for i, m in a.get("members", {}).items()}
+    out = []
+    for r in raids():
+        for part, ok in raid_parts(r["dev"][5:]):
+            disk = os.path.basename(os.path.dirname(os.path.realpath("/sys/class/block/" + part)))
+            if ok and (s := smart_disk(disk if disk != "block" else part)):
+                out.append({"name": names.get(s.get("serial")) or s["model"] or disk, "raid": r["name"], "online": True, "readonly": False, **s})
+    return out
+
+
+def smart_disk(disk):
+    try:
+        j = json.loads(run("smartctl", "-H", "-A", "-i", "-j", "/dev/" + disk).stdout)
+    except ValueError:
+        return None
+    raw = {a["id"]: a["raw"]["value"] for a in j.get("ata_smart_attributes", {}).get("table", [])}
+    return {"disk": disk, "ssd": word(f"/sys/block/{disk}/queue/rotational") == "0", "serial": j.get("serial_number", ""), "model": j.get("model_name", ""), "passed": j.get("smart_status", {}).get("passed"), "hours": j.get("power_on_time", {}).get("hours"),
+            "bad_sectors": raw.get(5, 0) + raw.get(197, 0) + raw.get(198, 0), "cable_errors": raw.get(199, 0)}
+
+
+def app_updates():
+    """Names of apps with a newer version, read from the results Docker Updates already has."""
+    try:
+        db = sqlite3.connect("file:/var/lib/docker/volumes/wud_data/_data/wud.sqlite?mode=ro", uri=True, timeout=5)
+        try:
+            return sorted(n for n, in db.execute("select c.name from containers c join container_results_history r on r.container_id = c.id where r.update_available = 1 "
+                                                 "and r.id = (select max(id) from container_results_history where container_id = c.id)"))
+        finally:
+            db.close()
+    except sqlite3.Error as e:
+        print("update list not readable:", e, flush=True)
+        return None
+
+
+def slow_checks():
+    out = {"smart": {p: smart(p) for p in data_drives()}, "raid_smart": raid_smart()}
+    r = run("apt", "list", "--upgradable", timeout=90)
+    new = re.findall(r"(?m)^[^/\s]+/(\S+) .*\[upgradable", r.stdout)
+    out["updates"] = None if r.returncode else {"all": len(new), "security": sum("-security" in x for x in new)}
+    out["reboot"] = Path("/run/reboot-required").exists()
+    log = run("journalctl", "-k", "--since", "-24h", "--no-pager", "-o", "cat").stdout
+    out["disk_errors"] = len(re.findall(r"I/O error(?!.*\b(?:fd|sr)\d)|EXT4-fs error|ata\d+.*(?:failed command|hard resetting|exception Emask)", log))
+    out["memory_kills"] = len(re.findall(r"Out of memory: Killed|oom-kill:", log))
+    out["app_updates"] = app_updates()
+    try:
+        t = json.loads(run("tailscale", "status", "--json").stdout)
+        out["tailscale"] = {"on": t["BackendState"] == "Running", "expires": stamp(t["Self"].get("KeyExpiry", ""))}
+    except (ValueError, KeyError):
+        out["tailscale"] = {"on": False, "expires": 0} if os.path.exists("/usr/sbin/tailscaled") else None  # not used here
+    return out
+
+
+# ---------- quick checks ----------
+cpu_before = {}
+
+
+def look(c):
+    """One container: state, health and how much it uses."""
+    info = docker(f"/containers/{c['Id']}/json")
+    if not info:
+        return None
+    s, name = info["State"], info["Name"].lstrip("/")
+    labels = info["Config"].get("Labels") or {}
+    out = {"name": name, "id": c["Id"][:12], "project": labels.get("com.docker.compose.project") or name, "state": s["Status"], "health": (s.get("Health") or {}).get("Status"),
+           "started": stamp(s.get("StartedAt")), "ended": stamp(s.get("FinishedAt")), "exit": s.get("ExitCode"), "restarts": info["RestartCount"],
+           "auto": info["HostConfig"]["RestartPolicy"]["Name"] not in ("", "no"), "oom": bool(s.get("OOMKilled")), "cpu": None, "mem": None}
+    if s["Status"] == "running":
+        st = docker(f"/containers/{c['Id']}/stats?stream=false&one-shot=true") or {}
+        used, now = (st.get("cpu_stats") or {}).get("cpu_usage", {}).get("total_usage"), time.monotonic_ns()
+        old = cpu_before.get(c["Id"])
+        if used is not None:
+            cpu_before[c["Id"]] = (used, now)
+            if old and used >= old[0]:
+                out["cpu"] = round(100 * (used - old[0]) / (now - old[1]) / os.cpu_count(), 1)
+        m = st.get("memory_stats") or {}
+        if "usage" in m:
+            out["mem"] = m["usage"] - m.get("stats", {}).get("inactive_file", 0)
+    return out
+
+
+def containers(pool):
+    listing = docker("/containers/json?all=1")
+    if listing is None:
+        return None
+    ids = {c["Id"] for c in listing}
+    for old in set(cpu_before) - ids:
+        del cpu_before[old]
+    return sorted((c for c in pool.map(look, listing) if c), key=lambda c: (c["project"], c["name"]))
+
+
+def units():
+    full = lambda u: u if "." in u else u + ".service"
+    show = run("systemctl", "show", "-p", "Id,ActiveState,LoadState,ConditionResult", *(full(u) for u, _ in SERVICES), "ssh.socket").stdout
+    state = {d["Id"]: d for b in show.split("\n\n") if (d := dict(x.split("=", 1) for x in b.splitlines() if "=" in x))}
+    failed = [x.split()[0] for x in run("systemctl", "--failed", "--no-legend", "--plain").stdout.splitlines() if x.split()]
+    out = []
+    for u, n in SERVICES:
+        d = state.get(full(u)) or next((v for k, v in state.items() if u == "smartmontools" and k == "smartd.service"), {})
+        if d.get("LoadState") in (None, "not-found", "masked"):
+            continue  # not installed here
+        ok = d["ActiveState"] in ("active", "activating", "reloading") or (u == "ssh" and state.get("ssh.socket", {}).get("ActiveState") == "active")
+        if ok or u != "smartmontools" or d.get("ConditionResult") != "no":  # drives of a virtual machine have nothing to monitor
+            out.append({"name": n, "unit": u, "ok": ok})
+    return out, failed
+
+
+def jobs():
+    out = []
+    for unit, title in JOBS:
+        p = dict(x.split("=", 1) for x in run("systemctl", "show", unit + ".service", "-p", "Result,ExecMainExitTimestamp,ActiveState", "--timestamp=unix").stdout.splitlines() if "=" in x)
+        n = run("systemctl", "list-timers", unit + ".timer", "--output=json").stdout
+        try:
+            following = (json.loads(n)[0].get("next") or 0) // 1000000
+        except (ValueError, IndexError, TypeError):
+            following = 0
+        last = int(m[1]) if (m := re.match(r"@(\d+)", p.get("ExecMainExitTimestamp", ""))) else 0
+        out.append({"name": title, "unit": unit, "running": p.get("ActiveState") in ("active", "activating"), "ok": p.get("Result") == "success", "last": last, "next": following})
+    if out[0]["last"] == 0 and BACKUPS.is_dir():  # nothing since the last reboot: go by the newest file
+        out[0]["last"] = int(max((f.stat().st_mtime for f in BACKUPS.glob("*.tar.zst")), default=0))
+    return out
+
+
+net_before = {}
+
+
+def network():
+    route = run("ip", "-j", "route", "show", "default").stdout
+    try:
+        r = json.loads(route)[0]
+    except (ValueError, IndexError):
+        return {"up": False, "internet": False}
+    dev, base = r["dev"], Path("/sys/class/net") / r["dev"]
+    now, rx, tx = time.monotonic(), int((base / "statistics/rx_bytes").read_text()), int((base / "statistics/tx_bytes").read_text())
+    old = net_before.get(dev)
+    net_before[dev] = (now, rx, tx)
+    internet = False
+    for host in ("1.1.1.1", "8.8.8.8"):
+        try:
+            socket.create_connection((host, 443), timeout=3).close()
+            internet = True
+            break
+        except OSError:
+            pass
+    try:
+        speed = int((base / "speed").read_text())
+    except (OSError, ValueError):
+        speed = None
+    return {"up": True, "internet": internet, "dev": dev, "ip": r.get("prefsrc", ""), "speed": speed,
+            **({"down": round((rx - old[1]) / (now - old[0])), "sent": round((tx - old[2]) / (now - old[0]))} if old else {})}
+
+
+def drives(slow):
+    mounts = {x.split()[1]: x.split()[3].split(",") for x in Path("/proc/1/mounts").read_text().splitlines()}  # the real ones, this service sees its own as read-only
+    temps = {}
+    for h in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            kind = word(h / "name")
+            if kind in ("drivetemp", "nvme"):
+                disk = next((h / "device" / "block").iterdir() if kind == "drivetemp" else (h / "device").glob("nvme*n*")).name
+                temps[disk] = int(word(h / "temp1_input")) // 1000
+        except (OSError, ValueError, StopIteration):
+            pass
+    out = []
+    for path, name in data_drives().items():
+        s = slow["smart"].get(path) or {}
+        d = {"name": name, "path": path, "online": path in mounts, "readonly": "ro" in mounts.get(path, []), "temp": temps.get(s.get("disk")), "starter": path == "/srv/Storage" and starter(), **s}
+        if d["online"]:
+            v = os.statvfs(path)
+            d.update(total=v.f_blocks * v.f_frsize, used=(v.f_blocks - v.f_bfree) * v.f_frsize, free=v.f_bavail * v.f_frsize)
+        out.append(d)
+    return out, [{**m, "temp": temps.get(m["disk"])} for m in slow["raid_smart"]]
+
+
+def machine():
+    mem = {k: int(v.split()[0]) * 1024 for k, v in (x.split(":") for x in Path("/proc/meminfo").read_text().splitlines())}
+    cpu = None
+    for h in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            if word(h / "name") in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal"):
+                cpu = max(int(p.read_text()) for p in h.glob("temp*_input")) // 1000
+        except (OSError, ValueError):
+            pass
+    return {"load": [round(x, 2) for x in os.getloadavg()], "host": socket.gethostname(), "cores": os.cpu_count(), "mem_total": mem["MemTotal"], "mem_used": mem["MemTotal"] - mem["MemAvailable"],
+            "swap_used": mem["SwapTotal"] - mem["SwapFree"], "swap_total": mem["SwapTotal"], "cpu_temp": cpu, "uptime": int(float(Path("/proc/uptime").read_text().split()[0])),
+            "os": next((x.split("=")[1].strip('"') for x in Path("/etc/os-release").read_text().splitlines() if x.startswith("PRETTY_NAME")), ""), "kernel": os.uname().release}
+
+
+# ---------- what counts as a problem ----------
+def ago(seconds):
+    m = int(seconds // 60)
+    return f"{m // 1440} days" if m >= 2880 else f"{m // 60} hours" if m >= 120 else f"{max(m, 1)} min"
+
+
+def problems(d, mem):
+    """Everything worth a look: (key, level, title, what to do)."""
+    now, out, slow = time.time(), [], d["slow"]
+    add = lambda key, level, title, tip, **k: out.append({"key": key, "level": level, "title": title, "tip": tip, **k})
+    hot = lambda key, value, limit: value is not None and value >= (limit - 3 if key in mem["open"] else limit)  # stops a warning flickering on and off
+    backup = d["jobs"][0]["running"]
+    installing = {n for n, j in read_json(DIR / "installs.json", {}).items() if j.get("state") == "working"}
+    chosen, paused = set(read_json(CONTROL / "stopped.json", [])), read_json(PAUSED, [])  # apps stopped on purpose in the Control Panel
+    if d["containers"] is None:
+        add("docker", "bad", "Docker is not answering", "Apps can't be checked. If this stays, restart the server from Settings.")
+    for c in d["containers"] or []:
+        n = c["name"]
+        if c["project"] in installing or n in paused or (c["project"] in chosen and c["state"] != "running"):
+            continue
+        loops = [t for t in mem["restarts"].get(n, []) if now - t < 900]
+        if c["state"] == "restarting" or len(loops) >= 3:
+            add("loop:" + n, "bad", f"{n} keeps crashing", "It starts and stops again and again. Its log usually says why.", container=c["id"])
+        elif c["state"] == "paused":
+            add("down:" + n, "warn", f"{n} is paused", "Someone paused it. Start it again in Portainer.", container=c["id"])
+        elif c["state"] != "running" and not backup and (c["auto"] or c["exit"]):
+            why = "ran out of memory" if c["oom"] else f"stopped {ago(now - c['ended'])} ago" + (f" with error {c['exit']}" if c["exit"] not in (0, None, 137, 143) else "") if c["ended"] else "never started"
+            add("down:" + n, "bad", f"{n} is down", f"It {why}. Start it in the Control Panel, or read its log.", container=c["id"])
+        elif c["health"] == "unhealthy":
+            add("sick:" + n, "bad", f"{n} is running but not healthy", "It fails its own health check. Restarting it in Portainer often helps.", container=c["id"])
+    here = {c["project"] for c in d["containers"] or []}
+    if d["containers"] is not None and not backup:
+        for f in STACKS.glob("*/compose.yaml"):
+            n = f.parent.name
+            if n not in here and n not in installing and not f.read_text(errors="replace").startswith(MARK):  # apps removed in the store are fine
+                add("gone:" + n, "bad", f"{n} is missing", f"It is set up in {f.parent} but none of its containers exist.")
+    for v in d["drives"] + d["raid_drives"]:
+        n = v["name"]
+        if not v["online"]:
+            add("mount:" + n, "bad", f"{n} is not connected", "The drive isn't showing up. Check its power and data cables.")
+            continue
+        if v.get("starter"):
+            continue  # the same drive as the system
+        used = 100 * v["used"] / v["total"] if v.get("total") else 0
+        if v["readonly"]:
+            add("ro:" + n, "bad", f"{n} is locked to read-only", "Linux does this after a drive error. Copy off anything important before a restart.")
+        if v.get("passed") is False:
+            add("smart:" + n, "bad", f"{n} says it is failing", "Copy its files somewhere else now and replace the drive.")
+        elif v.get("bad_sectors"):
+            add("sectors:" + n, "warn", f"{n} has {v['bad_sectors']} bad sectors", "Keep a copy of its files and watch whether the number grows.")
+        if hot("full:" + n, used, 85):
+            add("full:" + n, "bad" if used >= 95 else "warn", f"{n} is {used:.0f}% full", "Delete or move some files.")
+        limit = 70 if v.get("ssd") else 50
+        if hot("hot:" + n, v["temp"], limit):
+            add("hot:" + n, "bad" if v["temp"] >= limit + 10 else "warn", f"{n} is warm ({v['temp']}°C)", f"Best kept under {limit}°C. More airflow over the drive helps.")
+        rise = (v.get("cable_errors") or 0) - mem["cable"].get(n, [[0, v.get("cable_errors") or 0]])[0][1]
+        if rise > 0:
+            add("cable:" + n, "warn", f"{n} has a bad cable connection", f"{rise:,} new transfer errors in the last day. Replace or reseat its SATA cable.")
+    for r in d["raids"]:
+        n = r["name"]
+        if r["level"] == "raid0" and r["missing"]:
+            add("raid:" + n, "bad", f"{n} lost a drive", "This type has no protection, so its files can't be read. If only a cable came loose, shut the server down, fix it and start again.")
+        elif r["missing"] or (r["degraded"] and "raid:" + n in mem["open"]):  # stays until the new drive is completely filled
+            add("raid:" + n, "bad", f"{n} lost a drive", f"The replacement is being filled, {r['percent']}% done." if not r["missing"] else "Your files still work, but another failure can lose them. Open RAID in the Control Panel to see which drive it is.")
+        elif (d["raid_checks"].get(n) or {}).get("mismatch"):
+            add("mismatch:" + n, "warn", f"The drives in {n} are not exactly the same", "The check found differences. Open RAID in the Control Panel and choose Repair.")
+    if slow["disk_errors"]:
+        add("diskerr", "warn", f"{slow['disk_errors']} drive errors in the system log today", "Look at which drive it is under Settings > Logs.")
+    if slow["memory_kills"]:
+        add("oom", "warn", "The server ran out of memory today", "An app was stopped to free memory. See which app uses the most below.")
+    m = d["machine"]
+    if hot("mem", 100 * m["mem_used"] / m["mem_total"], 90):
+        add("mem", "warn", "Memory is almost full", "See which app uses the most below.")
+    if hot("cputemp", m["cpu_temp"], 85):
+        add("cputemp", "bad", f"The processor is hot ({m['cpu_temp']}°C)", "Check that the fan turns and the vents are clear of dust.")
+    if m["load"][1] > m["cores"] * 1.5:
+        add("load", "warn", "The processor has been very busy for 5 minutes", "See which app uses the most below.")
+    if not d["network"]["internet"]:
+        add("internet", "bad", "No internet connection", "Check the router. Apps on your own network keep working.")
+    if d["network"].get("speed") and 0 < d["network"]["speed"] < 1000:
+        add("speed", "warn", f"The network cable runs at only {d['network']['speed']} Mb/s", "It should be 1000. Try another cable or router port.")
+    if read_json("/etc/regnas-control/password.json", {}).get("first"):
+        add("password", "warn", "The starting password is still in use", "Open the Control Panel and choose your own password.")
+    if slow["tailscale"] and not slow["tailscale"]["on"]:
+        add("tailscale", "warn", "Tailscale is not connected", "You can't reach this server from outside until it is back.")
+    elif slow["tailscale"] and 0 < slow["tailscale"]["expires"] < now + 30 * 86400:
+        add("tskey", "warn", "Tailscale sign-in runs out soon", "Turn off key expiry for this server in the Tailscale admin page.")
+    for s in d["services"]:
+        if not s["ok"]:
+            add("svc:" + s["unit"], "bad", f"{s['name']} is not running", f"Start {s['unit']} under Settings > Services.")
+    for u in d["failed"]:
+        if u.removesuffix(".service") not in {j["unit"] for j in d["jobs"]} | {s["unit"] for s in d["services"]}:
+            add("unit:" + u, "warn", f"A system service failed: {u}", "Look it up under Settings > Services.")
+    for j in d["jobs"]:
+        if j["running"]:
+            continue
+        if not j["ok"]:
+            add("job:" + j["unit"], "bad", f"{j['name']} failed", f"See {j['unit']} under Settings > Services.")
+        elif now - j["last"] > 36 * 3600 and m["uptime"] > 36 * 3600:
+            add("job:" + j["unit"], "warn", f"{j['name']} has not run for {ago(now - j['last'])}" if j["last"] else f"{j['name']} has not run yet", "It should run every night.")
+    if slow["reboot"]:
+        add("reboot", "warn", "A restart is needed to finish updates", "Restart from Settings when it suits you.")
+    if slow["updates"] and slow["updates"]["security"]:
+        add("security", "warn", "A security update is waiting" if slow["updates"]["security"] == 1 else f"{slow['updates']['security']} security updates are waiting", "Updates normally install by themselves overnight.")
+    if slow["app_updates"]:
+        a = slow["app_updates"]
+        add("appup", "info", f"{len(a)} app update{'s' if len(a) > 1 else ''} available", ", ".join(a[:6]) + (" and more" if len(a) > 6 else "") + ". See Docker Updates.")
+    return out
+
+
+# ---------- the memory between checks ----------
+def remember(d, mem):
+    """Keep restart times, cable error counts and a short history of what happened."""
+    now, log = int(time.time()), lambda level, text: mem["events"].insert(0, {"at": now, "level": level, "text": text})
+    backup = d["jobs"][0]["running"]
+    if mem["backup"] is not None and backup != mem["backup"]:
+        log("info", "Nightly backup started, apps pause for a moment" if backup else "Backup finished" if d["jobs"][0]["ok"] else "Backup failed")
+    if d["containers"] is not None:
+        new = {c["name"]: [c["state"], c["started"], c["restarts"], c["id"]] for c in d["containers"]}
+        old = mem["containers"]
+        for n, (state, started, restarts, cid) in new.items():
+            was = old.get(n) if old is not None else [state, started, restarts, cid]
+            if was and was[3] == cid and restarts > was[2]:
+                mem["restarts"].setdefault(n, []).extend([now] * min(restarts - was[2], 5))
+            if backup or mem["backup"]:
+                continue
+            if was is None:
+                log("ok", f"{n} was added")
+            elif was[0] == "running" and state != "running":
+                log("bad", f"{n} stopped")
+            elif was[0] != "running" and state == "running":
+                log("ok", f"{n} started")
+            elif state == "running" and started != was[1]:
+                log("info", f"{n} was updated or rebuilt" if was[3] != cid else f"{n} restarted")
+        for n in set(old or {}) - set(new):
+            if not backup:
+                log("info", f"{n} was removed")
+        mem["containers"] = new
+    mem["backup"] = backup
+    mem["restarts"] = {n: k for n, t in mem["restarts"].items() if (k := [x for x in t if now - x < 900])}
+    for v in d["drives"] + d["raid_drives"]:  # one count per hour, the oldest is a day old
+        if v.get("cable_errors") is not None:
+            h = mem["cable"].setdefault(v["name"], [])
+            if not h or now - h[-1][0] >= 3600:
+                h.append([now, v["cable_errors"]])
+            while len(h) > 1 and now - h[0][0] > 86400:
+                h.pop(0)
+
+
+def raid_checks(rs, mem):
+    """Notes when a comparison of a RAID's drives is finished, and how many differences it found. The monthly one can
+    be spread over several nights; until it is complete, mdcheck keeps a file with how far it got."""
+    f, seen = DIR / "raid-checks.json", mem["raid_check"]
+    done = read_json(f, {})
+    for r in rs:
+        if r["action"] in ("check", "repair"):
+            seen[r["name"]] = r["action"]
+        elif r["name"] in seen and r["action"] == "idle":
+            m = re.search(r"^MD_UUID=(\S+)", run("mdadm", "--detail", "--export", r["dev"]).stdout, re.M)
+            if m and not Path("/var/lib/mdcheck/MD_UUID_" + m[1]).exists():
+                done[m[1]] = {"name": r["name"], "at": int(time.time()), "mismatch": 0 if seen.pop(r["name"]) == "repair" else r["mismatch"]}
+                write(f, done, 0o644)
+    return {v["name"]: v for v in done.values()}
+
+
+def note_changes(found, mem):
+    now, quiet = int(time.time()), ("down:",)  # container stops are already in the history
+    keys = {p["key"]: p for p in found}
+    for k, p in keys.items():
+        if k not in mem["open"]:
+            mem["open"][k] = {"since": now, "title": p["title"]}
+            if p["level"] != "info" and not k.startswith(quiet) and mem["ready"]:
+                mem["events"].insert(0, {"at": now, "level": p["level"], "text": p["title"]})
+        p["since"] = mem["open"][k]["since"]
+    for k in [k for k in mem["open"] if k not in keys]:
+        gone = mem["open"].pop(k)
+        if not k.startswith(quiet + ("appup",)):
+            mem["events"].insert(0, {"at": now, "level": "ok", "text": "Solved: " + gone["title"]})
+    mem["ready"] = True
+    del mem["events"][60:]
+
+
+def kind(key):
+    """Which switch on the Control Panel's Notification page a problem belongs to."""
+    k = key.split(":")[0]
+    return {"apps": ("down", "loop", "sick", "gone"), "drives": ("mount", "ro", "smart", "sectors", "full", "hot", "cable", "diskerr", "raid", "mismatch"), "backups": ("job",)}, k
+
+
+def muted(key):
+    groups, k = kind(key)
+    return next((g for g, ks in groups.items() if k in ks), "system") in read_json(CONTROL / "alerts.json", {}).get("off", [])
+
+
+mine = NAME  # the address, once it is known
+
+
+def send(title, text, level):
+    """One message to the phone. regnas-notify holds it during quiet hours and tries again when it can't be delivered."""
+    r = run(NOTIFY, "-", {"bad": "high", "warn": "default", "ok": "default"}[level], {"bad": "red_circle", "warn": "orange_circle", "ok": "white_check_mark"}[level], title, text, PAGE % mine)
+    if r.returncode:
+        print("alert not sent yet:", r.stderr.strip()[-200:], flush=True)
+    return r.returncode == 0
+
+
+def alerts(found, d, mem):
+    now, sent = int(time.time()), mem["sent"]
+    if d["machine"]["uptime"] < 300 or d["jobs"][0]["running"]:  # everything is still starting, or paused for the backup
+        return
+    here = {p["key"]: p for p in found if p["level"] != "info"}
+    new = [p for k, p in here.items() if now - p["since"] >= STEADY and not (k.startswith("job:") and "failed" in p["title"])  # the nightly job reports its own failures
+           and (k not in sent or (p["level"] == "bad" and sent[k]["level"] == "warn"))]
+    for k in here:
+        if k in sent:
+            sent[k]["gone"] = 0
+    for p in [p for p in new if muted(p["key"])]:  # switched off in the Control Panel: remembered, but not sent
+        sent[p["key"]] = {"title": p["title"], "level": p["level"], "since": sent.get(p["key"], p)["since"], "gone": 0, "muted": True}
+        new.remove(p)
+    if len(new) > 3:  # one message instead of a pile of them
+        done = send(f"{NAME}: {len(new)} problems", "\n".join("• " + p["title"] for p in new), "bad" if any(p["level"] == "bad" for p in new) else "warn")
+        new = new if done else []
+    else:
+        new = [p for p in new if send(f"{NAME}: " + p["title"], p["tip"], p["level"])]
+    for p in new:
+        sent[p["key"]] = {"title": p["title"], "level": p["level"], "since": sent.get(p["key"], p)["since"], "gone": 0}
+    for s in (s for k, s in sent.items() if k not in here and not s["gone"]):
+        s["gone"] = now
+    over = [k for k, s in sent.items() if s["gone"] and now - s["gone"] >= STEADY]
+    for k in [k for k in over if sent[k].get("muted")]:
+        del sent[k]
+        over.remove(k)
+    if len(over) > 3:
+        if send(f"{NAME}: {len(over)} problems solved", "\n".join("• " + sent[k]["title"] for k in over), "ok"):
+            for k in over:
+                del sent[k]
+    else:
+        for k in over:
+            if send(f"{NAME}: Solved", f"{sent[k]['title']}. It lasted {ago(sent[k]['gone'] - sent[k]['since'])}.", "ok"):
+                del sent[k]
+
+
+def write(path, data, mode):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.chmod(mode)
+    tmp.replace(path)
+
+
+def main():
+    global mine
+    memory = DIR / "health-memory.json"
+    mem = {"events": [], "open": {}, "restarts": {}, "cable": {}, "containers": None, "backup": None, "ready": False, "sent": {}, "raid_check": {}, **read_json(memory, {})}
+    slow, slow_at, waiting = None, 0, {}
+    with ThreadPoolExecutor(8) as pool, ThreadPoolExecutor(1) as side:
+        job = side.submit(slow_checks)
+        slow = job.result()
+        slow_at = time.monotonic()
+        while True:
+            begun = time.monotonic()
+            try:
+                if job.done():
+                    if job.exception():
+                        print("slow check failed:", repr(job.exception()), flush=True)
+                    else:
+                        slow = job.result()
+                    if begun - slow_at > 600:
+                        slow_at, job = begun, side.submit(slow_checks)
+                services, failed = units()
+                ds, inside = drives(slow)
+                rs = raids()
+                d = {"at": int(time.time()), "machine": machine(), "containers": containers(pool), "drives": ds, "raid_drives": inside, "raids": rs, "raid_checks": raid_checks(rs, mem), "network": network(), "services": services, "failed": failed,
+                     "jobs": jobs(), "slow": slow}
+                mine = d["network"].get("ip") or NAME
+                remember(d, mem)
+                found = problems(d, mem)
+                # one bad look can be a restart in progress, so a problem must be seen twice
+                waiting = {p["key"]: waiting.get(p["key"], 0) + 1 for p in found}
+                found = [p for p in found if waiting[p["key"]] > 1 or p["key"] in mem["open"]]
+                note_changes(found, mem)
+                alerts(found, d, mem)
+                found.sort(key=lambda p: ("bad", "warn", "info").index(p["level"]))
+                d["slow"] = {k: v for k, v in slow.items() if k not in ("smart", "raid_smart")}
+                write(OUT, {**d, "problems": found, "events": mem["events"][:40]}, 0o644)
+                write(memory, mem, 0o600)
+            except Exception as e:  # keep watching; the page itself reports when this file gets old
+                print("check failed:", type(e).__name__, e, "line", e.__traceback__.tb_lineno, flush=True)
+            time.sleep(max(1, EVERY - (time.monotonic() - begun)))
+
+
+if __name__ == "__main__":
+    main()

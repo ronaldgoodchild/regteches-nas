@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""REGTeches - every phone alert from the server goes through here (Ronald Goodchild)
+
+  regnas-notify KIND PRIORITY TAGS TITLE TEXT [LINK]    send one alert, following the Control Panel's settings
+  regnas-notify --flush                                 send what was held back, pass on Docker Updates messages
+  regnas-notify --test                                  a test message, always sent
+
+KIND is one of apps, drives, system, backups, updates, or - when the sender already looked at the switches.
+An alert that can't be delivered is kept and tried again. If the settings can't be read, everything is sent.
+"""
+import fcntl
+import json
+import os
+import socket
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+DIR = Path(os.environ.get("CONTROL_DIR", "/var/lib/regnas-control"))
+NTFY = os.environ.get("NTFY", "http://127.0.0.1:8090/")
+try:
+    TOPIC = Path("/etc/regnas-control/topic").read_text().strip()  # made by the installer, different on every server
+except OSError:
+    TOPIC = "regnas"
+RELAY, NAME = TOPIC + "-updates", socket.gethostname()
+LEVELS = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5, "max": 5}
+
+
+def settings():
+    s = {"off": [], "quiet": {"on": False, "from": "22:00", "to": "07:00", "urgent": True}}
+    try:
+        d = json.loads((DIR / "alerts.json").read_text())
+        return {"off": list(d.get("off", [])), "quiet": {**s["quiet"], **d.get("quiet", {})}}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return s
+
+
+def quiet_now(q, now=None):
+    if not q["on"] or q["from"] == q["to"]:
+        return False
+    t = time.strftime("%H:%M", time.localtime(now))
+    return q["from"] <= t < q["to"] if q["from"] < q["to"] else t >= q["from"] or t < q["to"]
+
+
+def post(m):
+    body = {"topic": TOPIC, "title": m["title"], "message": m["text"], "priority": m["priority"], "tags": m["tags"]}
+    if m.get("link"):
+        body["click"] = m["link"]
+    try:
+        with urllib.request.urlopen(urllib.request.Request(NTFY, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=8) as r:
+            return r.status == 200
+    except OSError as e:
+        print("not delivered yet:", e, file=sys.stderr)
+        return False
+
+
+def hold(m):
+    with open(DIR / "held.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(m) + "\n")
+
+
+def notify(kind, m):
+    s = settings()
+    if kind in s["off"]:
+        return
+    if quiet_now(s["quiet"]) and not (s["quiet"]["urgent"] and m["priority"] >= 4):
+        hold(m)
+    elif not post(m):
+        hold(m)
+
+
+def flush():
+    try:
+        seen = json.loads((DIR / "relay.json").read_text())
+    except (OSError, ValueError):
+        seen = {"at": int(time.time()), "ids": []}
+    try:
+        with urllib.request.urlopen(f"{NTFY}{RELAY}/json?poll=1&since={seen['at']}", timeout=8) as r:
+            for line in r:
+                e = json.loads(line)
+                if e.get("event") == "message" and e["id"] not in seen["ids"]:
+                    notify("updates", {"title": e.get("title") or "App update", "text": e.get("message", ""), "priority": e.get("priority", 3), "tags": e.get("tags", [])})
+                    seen = {"at": e["time"], "ids": (seen["ids"] + [e["id"]])[-100:]}
+    except (OSError, ValueError, KeyError) as e:
+        print("Docker Updates messages not read:", e, file=sys.stderr)
+    (DIR / "relay.json").write_text(json.dumps(seen))
+    held = DIR / "held.jsonl"
+    if not held.exists():
+        return
+    s, items = settings(), []
+    for x in held.read_text(encoding="utf-8").splitlines():
+        try:
+            items.append(json.loads(x))
+        except ValueError:
+            pass
+    quiet = quiet_now(s["quiet"])
+    go = [m for m in items if not quiet or (s["quiet"]["urgent"] and m["priority"] >= 4)]
+    if not go:
+        return
+    if len(go) > 3:
+        ok = post({"title": f"{NAME}: {len(go)} alerts while it was quiet", "text": "\n".join("• " + m["title"].removeprefix(NAME + ": ") for m in go[-25:]), "priority": max(m["priority"] for m in go), "tags": ["crescent_moon"]})
+        left = [] if ok else go
+    else:
+        left = [m for m in go if not post(m)]
+    keep = [m for m in items if m not in go] + left
+    if keep:
+        held.write_text("".join(json.dumps(m) + "\n" for m in keep[-200:]), encoding="utf-8")
+    else:
+        held.unlink()
+
+
+def main(a):
+    DIR.mkdir(mode=0o755, exist_ok=True)
+    with open(DIR / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if a == ["--flush"]:
+            flush()
+        elif a == ["--test"]:
+            return 0 if post({"title": NAME + ": Test alert", "text": "Alerts from the Control Panel reach your phone.", "priority": 3, "tags": ["white_check_mark"]}) else 1
+        elif len(a) in (5, 6):
+            notify(a[0], {"title": a[3], "text": a[4], "priority": LEVELS.get(a[1]) or int(a[1]), "tags": a[2].split(","), "link": a[5] if len(a) == 6 else ""})
+        else:
+            print(__doc__)
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,27 @@
+# REGTeches NAS - the home screen (Ronald Goodchild)
+name: home
+services:
+  home:
+    image: python:3.15-alpine
+    container_name: home
+    labels:
+      wud.watch.digest: "true"   # also notice small fixes to the same version
+      wud.tag.include: ^3\.15-alpine$
+    command: ["python", "-B", "/app/app.py"]
+    restart: always
+    init: true
+    user: "__UID__:__GID__"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      TZ: __TZ__
+      OWNER_IDS: "__UID__:__GID__"
+      SERVER_IP: host.docker.internal
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports:
+      - "80:8080"
+    volumes:
+      - .:/app:ro
+      - /var/lib/regnas-home:/state:ro
+      - /var/lib/regnas-install/queue:/queue   # install requests only, the installer checks them

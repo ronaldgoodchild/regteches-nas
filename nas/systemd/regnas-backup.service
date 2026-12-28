@@ -1,0 +1,7 @@
+[Unit]
+Description=REGTeches nightly settings backup
+After=docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/regnas-backup
+TimeoutStartSec=2h

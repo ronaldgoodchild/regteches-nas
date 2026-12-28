@@ -1,0 +1,876 @@
+#!/usr/bin/env python3
+"""REGTeches - RAID drives behind the server Control Panel (Ronald Goodchild)
+
+  regnas-raid raid                                 what the RAID page shows, as JSON
+  regnas-raid raid-check | raid-putback  < JSON    quick changes, answered in JSON
+  regnas-raid build | replace | remove  'JSON'     long jobs, started by regnas-control-task; they write a plain log
+
+This program can erase drives, so it trusts nobody: every drive is looked up again by its serial number right before it
+is touched, and a drive is left alone when the system, an app, the backups or a RAID uses it, or when anything is unclear.
+"""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+_l = importlib.machinery.SourceFileLoader("panel_admin", str(Path(__file__).resolve().with_name("regnas-control-admin")))
+sys.dont_write_bytecode = True
+A = importlib.util.module_from_spec(importlib.util.spec_from_loader("panel_admin", _l))
+_l.exec_module(A)
+No, run, must, parsed = A.No, A.run, A.must, A.parsed
+
+SRV, FSTAB, MDCONF, STACKS = Path("/srv"), Path("/etc/fstab"), Path("/etc/mdadm/mdadm.conf"), Path("/opt/stacks")
+MEMORY = Path("/var/lib/regnas-control/raid.json")      # which drives belong to a RAID, so a missing one still has a name
+CHECKS = Path("/var/lib/regnas-home/raid-checks.json")  # written by regnas-health when a check is finished
+PAUSED = Path("/run/regnas-raid-paused.json")           # apps this program stops for a moment; regnas-health skips them
+NIGHTLY = ("regnas-backup",)
+MAIN = "/srv/Storage"                                   # starts as a folder on the system drive
+QUOTES = " \t\"'“”‘’"  # people copy the quotes along with the name
+KEPT = "RAID-kept-files"
+RAID_PART = "A19D880F-05FC-4D3B-A006-743F0F84911E"
+KINDS = {"mirror": ("1", 2, "Mirror"), "parity": ("5", 3, "Striped with parity"), "stripe": ("0", 2, "Joined for space"), "single": (None, 1, "Separate drive")}
+BRANDS = [(r"^(WDC|WD)", "WD"), (r"^TOSHIBA", "Toshiba"), (r"^(ST\d|SEAGATE)", "Seagate"), (r"SAMSUNG", "Samsung"), (r"^(HGST|HTS|HUA|HUS|Hitachi)", "Hitachi"), (r"^(CT\d|Crucial)", "Crucial"), (r"^Micron", "Micron"), (r"SanDisk", "SanDisk"), (r"KINGSTON", "Kingston"), (r"INTEL", "Intel")]
+
+
+def say(*a):
+    print(*a, flush=True)
+
+
+def long(*cmd, quiet=False):
+    """A command that may take hours. Returns its output."""
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if r.returncode and not quiet:
+        raise No(f"{cmd[0]}: " + (r.stderr or r.stdout).strip()[-300:])
+    return r.stdout
+
+
+def low(text):
+    """The start of a sentence, for use halfway one."""
+    return text if text.startswith(("Docker", "USB")) else text[0].lower() + text[1:]
+
+
+def human(b):
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if b < 1000 or u == "TB":
+            return f"{b:.0f} {u}" if b >= 10 or u in ("B", "KB") else f"{b:.1f}".removesuffix(".0") + f" {u}"
+        b /= 1000
+
+
+def read(path):
+    try:
+        return Path(path).read_text(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def write(path, text, mode=None):
+    """Replaces a file in one step, so a power cut leaves the old or the new one."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".raid-new")
+    tmp.write_text(text, encoding="utf-8")
+    if path.exists():
+        s = path.stat()
+        os.chown(tmp, s.st_uid, s.st_gid)
+        tmp.chmod(s.st_mode & 0o7777)
+    elif mode:
+        tmp.chmod(mode)
+    with open(tmp) as f:
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+def load(path, empty):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return empty
+
+
+# ---------- what is there ----------
+def starter():
+    """True while Storage is still a folder on the system drive."""
+    return fstab().get(MAIN) == str(A.STARTER)
+
+
+def fstab():
+    """{mount point: source} of the data drives, also the ones that are not connected."""
+    return {f[1]: f[0] for x in read(FSTAB).splitlines() if (f := x.split()) and not x.lstrip().startswith("#") and len(f) > 3 and re.fullmatch(r"/srv/[^/]+", f[1])}
+
+
+def blocks():
+    d = parsed(run("lsblk", "-J", "-b", "-o", "NAME,PATH,KNAME,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN,HCTL,FSTYPE,LABEL,UUID,MOUNTPOINTS"), None)
+    if not d or not d.get("blockdevices"):
+        raise No("The drives could not be read, so nothing was changed.")
+    return d["blockdevices"]
+
+
+def below(d):
+    for c in d.get("children") or []:
+        yield c
+        yield from below(c)
+
+
+def mounts(d):
+    return [m for x in [d, *below(d)] for m in x.get("mountpoints") or [] if m]
+
+
+def port(d):
+    m = re.search(r"/ata(\d+)/", os.path.realpath("/sys/block/" + d["kname"]))
+    return int(m[1]) if m else 0
+
+
+def friendly(ds):
+    """Toshiba 1 TB. Two of the same get the end of their serial number too."""
+    for d in ds:
+        model = (d.get("model") or "").strip()
+        brand = next((n for p, n in BRANDS if re.search(p, model, re.I)), model.split()[0][:16] if model else "Drive")
+        n = d["size"] / 1e12
+        d["title"] = f"{brand} " + (f"{round(n, 1):g} TB" if n >= .95 else f"{round(d['size'] / 1e9)} GB")
+    names = [d["title"] for d in ds]
+    for d in ds:
+        if names.count(d["title"]) > 1:
+            d["title"] += f" ({(d.get('serial') or d['kname'])[-4:]})"
+    return ds
+
+
+def binds():
+    """Folders on /srv that apps use: [(app, folder)]. Stopped apps count too. None when Docker doesn't answer."""
+    ids = run("docker", "ps", "-aq")
+    if ids.returncode:
+        return None
+    out = []
+    if ids.stdout.split():
+        r = run("docker", "inspect", *ids.stdout.split())
+        if r.returncode:
+            return None
+        for c in json.loads(r.stdout):
+            project = (c["Config"].get("Labels") or {}).get("com.docker.compose.project")
+            for m in c.get("Mounts") or []:
+                if str(m.get("Source", "")).startswith("/srv"):
+                    out.append((c["Name"].lstrip("/"), project, m["Source"]))
+    for f in STACKS.glob("*/compose*.y*ml"):  # apps that were taken off with their data kept
+        for src in re.findall(r"(/srv/[^\s:'\"]+)", read(f)):
+            out.append((f.parent.name, f.parent.name, src))
+    return out
+
+
+OURS = ("files",)  # it shows every drive; its settings are changed along with the drives
+
+
+def lock(at, used):
+    """Why the drive or RAID at this folder has to be left alone, or nothing."""
+    if used is None:
+        return "Docker isn't answering, so it isn't clear which apps use it"
+    if (Path(at) / "Backups").exists():
+        return "Your backups are on it"
+    if (Path(at) / KEPT).exists():
+        return "It holds files that were kept from an earlier RAID build"
+    apps = sorted({n for n, p, s in used if p not in OURS and (s == at or s.startswith(at + "/") or at.startswith(s.rstrip("/") + "/"))})
+    return f"{', '.join(apps[:3])} use{'s' if len(apps) == 1 else ''} it" if apps else ""
+
+
+def contents(at):
+    try:
+        return sorted(x.name for x in Path(at).iterdir() if x.name != "lost+found")
+    except OSError:
+        return ["?"]
+
+
+SMART = Path("/run/regnas-raid-smart.json")
+
+
+def smart(ds):
+    """Health of each drive, looked up at most every 10 minutes."""
+    old = load(SMART, {})
+    if time.time() - old.get("at", 0) < 600 and all(d["serial"] in old["drives"] for d in ds):
+        return old["drives"]
+
+    def one(d):
+        j = parsed(run("smartctl", "-H", "-A", "-j", d["path"]), {})
+        raw = {a["id"]: a["raw"]["value"] for a in j.get("ata_smart_attributes", {}).get("table", [])}
+        return d["serial"], {"passed": j.get("smart_status", {}).get("passed"), "hours": j.get("power_on_time", {}).get("hours"), "bad_sectors": raw.get(5, 0) + raw.get(197, 0) + raw.get(198, 0), "temp": (j.get("temperature") or {}).get("current")}
+    with ThreadPoolExecutor(6) as pool:
+        new = dict(pool.map(one, ds))
+    write(SMART, json.dumps({"at": time.time(), "drives": new}), 0o600)
+    return new
+
+
+def temps():
+    out = {}
+    for h in Path("/sys/class/hwmon").glob("hwmon*"):
+        try:
+            if read(h / "name") == "drivetemp":
+                out[next((h / "device" / "block").iterdir()).name] = int(read(h / "temp1_input")) // 1000
+        except (OSError, ValueError, StopIteration):
+            pass
+    return out
+
+
+def old_name(dev):
+    """A RAID that the system found on drives but that has no folder here, such as one on a drive from another PC."""
+    m = re.search(r"^MD_NAME=(\S+)", run("mdadm", "--detail", "--export", dev).stdout, re.M)
+    return "Old " + re.sub(r"[^A-Za-z0-9-]", "", m[1].split(":")[-1])[:20] if m else "Old " + Path(dev).name
+
+
+def md_uuid(dev, examine=False):
+    m = re.search(r"^MD_UUID=(\S+)", run("mdadm", "--examine" if examine else "--detail", "--export", dev).stdout, re.M)
+    return m[1] if m else ""
+
+
+def number(text):
+    return int(text) if re.fullmatch(r"\d+", text) else 0
+
+
+def arrays():
+    """Every RAID that the system runs right now."""
+    out, points = [], {}
+    for at, src in fstab().items():
+        points[os.path.realpath("/dev/disk/by-uuid/" + src.removeprefix("UUID=")) if src.startswith("UUID=") else os.path.realpath(src)] = at
+    for s in sorted(Path("/sys/block").glob("md*/md")):
+        k = s.parent.name
+        members = []
+        for x in s.glob("dev-*"):
+            part = os.path.basename(os.path.realpath(x / "block"))
+            state = read(x / "state")
+            if part:
+                members.append({"part": part, "slot": read(x / "slot"), "faulty": "faulty" in state, "sync": "in_sync" in state, "there": os.path.exists("/sys/class/block/" + part)})
+        done, _, total = read(s / "sync_completed").partition(" / ")
+        done, total, speed = number(done), number(total), number(read(s / "sync_speed"))
+        size, wanted = number(read(s.parent / "size")) * 512, number(read(s / "raid_disks"))
+        good = [m for m in members if not m["faulty"] and m["there"]]
+        at = points.get("/dev/" + k, "")
+        v = {"dev": "/dev/" + k, "uuid": md_uuid("/dev/" + k), "level": read(s / "level"), "state": read(s / "array_state"), "size": size, "wanted": wanted, "degraded": number(read(s / "degraded")), "missing": max(0, wanted - len(good)),
+             "action": read(s / "sync_action") or "idle", "percent": round(100 * done / total, 1) if total else 0, "left": (total - done) // 2 // speed if speed and total else 0, "members": members, "at": at, "name": Path(at).name if at else old_name("/dev/" + k), "open": bool(at) and A.mounted(at)}
+        out.append(v)
+    return out
+
+
+def drives(health=False):
+    """Every drive in the server, with the reason when it has to be left alone."""
+    all_blocks, used, tab, running, mem = blocks(), binds(), fstab(), arrays(), load(MEMORY, {})
+    members = {m["part"]: a for a in running if a["size"] for m in a["members"] if m["there"]}
+    ds = friendly([d for d in all_blocks if d["type"] == "disk" and d["size"] > 0 and not re.match(r"(zram|ram|nbd|loop|sr|fd|md|dm-)", d["kname"])])
+    looks = smart([d for d in ds if d.get("serial")]) if health else {}
+    warm = temps() if health else {}
+    uuid_at = {src.removeprefix("UUID="): at for at, src in tab.items()}
+    out = []
+    for d in ds:
+        kids, points = list(below(d)), mounts(d)
+        parts = [x for x in [d, *kids] if x["kname"] in members]
+        data = sorted({p for p in points if re.fullmatch(r"/srv/[^/]+", p)} | {uuid_at[x["uuid"]] for x in [d, *kids] if x.get("uuid") in uuid_at and x["type"] in ("disk", "part")})
+        old = [x for x in [d, *kids] if x.get("fstype") == "linux_raid_member" and x["kname"] not in members]
+        kids = [x for x in kids if not (x["type"].startswith(("raid", "md")) or x["kname"].startswith("md")) or x["size"]]  # leftovers of a RAID that can't start
+        o = {"id": d.get("serial") or "", "name": d["title"], "path": d["path"], "kname": d["kname"], "model": (d.get("model") or "").strip(), "size": d["size"], "ssd": not d["rota"], "port": port(d), "state": "free", "lock": "", "about": "Empty", "folders": [], "at": "", "raid": "", "old_raid": "",
+             "temp": warm.get(d["kname"]), **{k: v for k, v in looks.get(d.get("serial"), {}).items() if k != "temp" or d["kname"] not in warm}}
+        if [p for p in points if not re.fullmatch(r"/srv/[^/]+", p)]:
+            o.update(state="system" if {"/", "/boot", "/boot/efi", "[SWAP]"} & set(points) else "used", about="The system and your apps" if "/" in points else "In use")
+            o["lock"] = "The system runs from it" if o["state"] == "system" else "Something else has it open"
+        elif parts:
+            a = members[parts[0]["kname"]]
+            o.update(state="raid", raid=a["uuid"], about=f"Part of {a['name']}", lock=f"It is part of {a['name']}", faulty=any(m["faulty"] for m in a["members"] if m["part"] == parts[0]["kname"]))
+        elif d.get("tran") == "usb":
+            o.update(state="usb", about="USB drive", lock="USB drives lose their connection too easily for this")
+        elif not o["id"]:
+            o.update(state="used", about="No serial number", lock="It has no serial number, so it can't be told apart safely")
+        elif [x for x in kids if x["type"] != "part"] or [x for x in [d, *kids] if x.get("fstype") in ("LVM2_member", "crypto_LUKS", "zfs_member")]:
+            o.update(state="used", about="Used by another part of the system", lock="Another part of the system uses it")
+        elif data:
+            at = data[0]
+            ok = A.mounted(at)
+            o.update(state="data", at=at, folders=contents(at) if ok else [], about=Path(at).name + (": empty" if ok and not contents(at) else ""))
+            o["lock"] = "It holds more than one drive folder" if len(data) > 1 else "It isn't open, so its files can't be seen" if not ok else lock(at, used)
+            if ok:
+                u = shutil.disk_usage(at)
+                o.update(used=u.used, files=bool(o["folders"]))
+        elif old:
+            u = md_uuid(old[0]["path"], True)
+            o.update(old_raid=u, about="Was part of " + mem.get(u, {}).get("name", "an earlier RAID"))
+            if u in mem and u not in [a["uuid"] for a in running if a["size"]]:
+                o["lock"] = f"It belongs to {mem[u].get('name', 'a RAID')}, which isn't running"
+        elif [x for x in [d, *kids] if x.get("fstype")]:
+            o.update(about="Has old files on it (" + ", ".join(sorted({x["fstype"] for x in [d, *kids] if x.get("fstype")})) + ")")
+        elif kids:
+            o.update(about="Has empty partitions")
+        if [x["id"] for x in out if x["id"] and x["id"] == o["id"]]:
+            o.update(state="used", lock="Two drives report the same serial number")
+        out.append(o)
+    return sorted(out, key=lambda o: (o["port"] or 99, o["kname"]))
+
+
+def keep_memory(ds, av):
+    """Remember who is in each RAID, so a drive that disappears can still be named and found by its serial number."""
+    mem, before = load(MEMORY, {}), read(MEMORY)
+    for a in av:
+        if not a["uuid"] or not a["size"] or not a["at"]:
+            continue
+        m = mem.setdefault(a["uuid"], {"members": {}})
+        m.update(name=a["name"], level=a["level"])
+        for d in ds:
+            if d["raid"] == a["uuid"]:
+                m["members"][d["id"]] = {"name": d["name"], "port": d["port"], "size": d["size"], "ssd": d["ssd"]}
+        if not a["missing"] and not a["degraded"]:  # complete: forget drives that were replaced
+            m["members"] = {k: v for k, v in m["members"].items() if any(d["id"] == k and d["raid"] == a["uuid"] for d in ds)}
+    text = json.dumps(mem)
+    if text != before:
+        write(MEMORY, text, 0o600)
+    return mem
+
+
+def info(_):
+    ds, av = drives(True), arrays()
+    mem, checks, out = keep_memory(ds, av), load(CHECKS, {}), []
+    trouble = {p["key"].split(":", 1)[1]: p["title"] for p in load("/var/lib/regnas-home/health.json", {}).get("problems", []) if p["key"].startswith(("cable:", "smart:", "sectors:"))}
+    for d in ds:
+        d["warn"] = "It says it is failing" if d.get("passed") is False else trouble.get(Path(d["at"]).name) or trouble.get(d["name"]) or (f"{d['bad_sectors']} bad sectors" if d.get("bad_sectors") else "")
+    for a in av:
+        here = {d["id"]: d for d in ds if d["raid"] == a["uuid"]}
+        o = {k: a[k] for k in ("uuid", "name", "level", "size", "wanted", "degraded", "missing", "action", "percent", "left", "at", "open", "state")}
+        o["gone"] = [{"id": i, **m} for i, m in mem.get(a["uuid"], {}).get("members", {}).items() if i not in here] if a["missing"] else []
+        o["bad"] = [d["name"] for d in here.values() if d.get("faulty")]
+        o["drives"] = [d["name"] for d in here.values()]
+        o["back"] = [{"id": d["id"], "name": d["name"]} for d in ds if a["missing"] and (d["old_raid"] == a["uuid"] or (d["raid"] == a["uuid"] and d.get("faulty")))]
+        o["check"] = checks.get(a["uuid"])
+        if o["open"]:
+            u = shutil.disk_usage(a["at"])
+            o.update(used=u.used, free=u.free, total=u.total, lock=lock(a["at"], binds()))
+        out.append(o)
+    running = {a["uuid"] for a in av if a["size"]}
+    lost = [{"uuid": u, "name": m.get("name", "RAID"), "drives": [x["name"] for x in m["members"].values()]} for u, m in mem.items() if u not in running]
+    when = re.search(r"@(\d+)", run("systemctl", "show", "mdcheck_start.timer", "-p", "NextElapseUSecRealtime", "--timestamp=unix").stdout)
+    return {"drives": ds, "arrays": [o for o in out if o["size"]], "lost": lost, "next_check": int(when[1]) if when else 0, "kept": kept(), "starter": starter(), "taken": sorted(p.name for p in SRV.iterdir())}
+
+
+# ---------- small steps ----------
+def busy():
+    for u in NIGHTLY:
+        if run("systemctl", "is-active", u + ".service").stdout.strip() in ("active", "activating"):
+            raise No("The nightly backup is running. Try again when it is finished.")
+
+
+def chosen(d, fewest, most=8):
+    """The drives the owner picked and typed the names of, looked up again now."""
+    ids, typed = d.get("drives"), d.get("typed")
+    if not isinstance(ids, list) or not isinstance(typed, list) or len(ids) != len(typed) or len(set(map(str, ids))) != len(ids) or not fewest <= len(ids) <= most:
+        raise No(f"Pick {fewest if fewest == most else f'at least {fewest}'} drive{'s' if fewest > 1 else ''} for this.")
+    now = {x["id"]: x for x in drives() if x["id"]}
+    out = []
+    for i, t in zip(ids, typed):
+        x = now.get(i)
+        if not x:
+            raise No("One of those drives is no longer there. Nothing was changed.")
+        if x["lock"]:
+            raise No(f"{x['name']} can't be used: {low(x['lock'])}.")
+        if str(t).strip(QUOTES).casefold() != x["name"].casefold():
+            raise No(f'The name you typed for {x["name"]} doesn\'t match. Nothing was changed.')
+        if parsed(run("smartctl", "-H", "-j", x["path"]), {}).get("smart_status", {}).get("passed") is False:
+            raise No(f"{x['name']} says it is failing, so it isn't used.")
+        out.append(x)
+    return out
+
+
+def same(x):
+    """The drive as it is now. Stops when another drive took its place or something started to use it."""
+    y = next((y for y in drives() if y["id"] == x["id"]), None)
+    if not y or y["size"] != x["size"] or y["model"] != x["model"]:
+        raise No(f"{x['name']} changed or disappeared.")
+    if y["lock"] or y["at"] or [m for b in blocks() if b["path"] == y["path"] for m in mounts(b)]:
+        raise No(f"{x['name']} is in use after all.")
+    return y
+
+
+def holders(dev):
+    """Programs that still have this drive open in a view of their own, such as an app container."""
+    want, out = f"{os.major(os.stat(dev).st_rdev)}:{os.minor(os.stat(dev).st_rdev)}", set()
+    for p in Path("/proc").glob("[0-9]*/mountinfo"):
+        if any(x.split()[2:3] == [want] for x in read(p).splitlines()):
+            out.add(read(p.parent / "comm"))
+    return out
+
+
+def copy(src, dst):
+    Path(dst).mkdir(parents=True, exist_ok=True)
+    long("rsync", "-aHAX", "--numeric-ids", "--exclude=/lost+found", f"{src}/", f"{dst}/")
+
+
+def differs(src, dst):
+    """Compares every byte of every file."""
+    r = subprocess.run(["rsync", "-aHAXnic", "--numeric-ids", "--exclude=/lost+found", f"{src}/", f"{dst}/"], capture_output=True, text=True, errors="replace")
+    if r.returncode:
+        raise No("The copies could not be compared: " + r.stderr.strip()[-200:])
+    return [x for x in r.stdout.splitlines() if x and not x.startswith(".d..t")]
+
+
+def edit_fstab(drop=(), add=None):
+    lines = [x for x in read(FSTAB).splitlines() if not ((f := x.split()) and not x.lstrip().startswith("#") and len(f) > 1 and f[1] in drop)]
+    if add:
+        lines.append(add)
+    shutil.copy2(FSTAB, "/etc/fstab.before-raid")
+    write(FSTAB, "\n".join(lines) + "\n")
+    must("systemctl", "daemon-reload")
+
+
+def edit_shares(drop=(), add=None):
+    parts, out, closed = A.sections(A.CONF.read_text(encoding="utf-8")), [], []
+    for n, b in parts:
+        p = A.option(b, "path")
+        if A.mine(n, b) and any(p == x or p.startswith(x + "/") for x in drop):
+            closed.append(n)
+        else:
+            out.append((n, b))
+    if add:
+        if any(str(n).lower() == add.lower() for n, _ in out if n):
+            raise No("There already is a shared folder with that name.")
+        me = A.owner().pw_name
+        out[-1] = (out[-1][0], out[-1][1].rstrip("\n") + "\n\n")
+        out.append((add, f"[{add}]\n   comment = Made in the Control Panel\n   path = /srv/{add}\n   valid users = {me}\n   read only = no\n   force user = {me}\n   create mask = 0660\n   directory mask = 0770\n   veto files = /lost+found/\n"))
+    if closed or add:
+        A.save(out)
+        for n in closed:
+            run("smbcontrol", "smbd", "close-share", n)
+    return closed
+
+
+def edit_apps(drop=(), add=None):
+    """The Files app lists each drive in its settings."""
+    names = [Path(x).name for x in drop]
+    f = STACKS / "files/compose.yaml"
+    if f.exists():
+        write(f, volume_lines(read(f) + "\n", names, add, "      - /srv/{0}:/srv/{0}\n"))
+    f = STACKS / "files/data/config.yaml"
+    if f.exists():
+        t = read(f) + "\n"
+        for n in names:
+            t = re.sub(rf"(?m)^    - path: /srv/{re.escape(n)}\n(      .*\n)+", "", t)
+        if add:
+            t = re.sub(r"(?m)^auth:", f"    - path: /srv/{add}\n      name: {add}\n      config: *c\nauth:", t, count=1)
+        write(f, t)
+
+
+def volume_lines(t, names, add, line):
+    for n in names:
+        t = re.sub(rf"(?m)^\s+- /srv/{re.escape(n)}:.*\n", "", t)
+    if add:
+        at = [m.end() for m in re.finditer(r"(?m)^\s+- /srv/[^/\n]+:.*\n", t)]
+        if at:
+            t = t[:at[-1]] + line.format(add) + t[at[-1]:]
+    return t
+
+
+class Pause:
+    """Stops the apps that show every drive, because their view keeps a drive open, and starts them again whatever happens."""
+
+    def __init__(self, folders, moving=False):
+        used = binds()
+        if used is None:
+            raise No("Docker isn't answering. Nothing was changed.")
+        up = run("docker", "ps", "--format", "{{.Names}}").stdout.split()
+        self.apps = sorted({n for n, p, s in used if n in up and (n in OURS or any(s == f or f.startswith(s.rstrip("/") + "/") for f in folders) or (moving and (s + "/").startswith(MAIN + "/")))})
+
+    def __enter__(self):
+        if self.apps:
+            say("Pausing for a moment:", ", ".join(self.apps))
+            write(PAUSED, json.dumps(self.apps), 0o644)
+            must("docker", "stop", "-t", "20", *self.apps)
+        return self
+
+    def back(self):
+        if self.apps:
+            for p in OURS:  # with the new list of drives
+                f = STACKS / p / "compose.yaml"
+                if p in self.apps and f.exists():
+                    r = run("docker", "compose", "-f", str(f), "up", "-d")
+                    if r.returncode:
+                        say(f"{p} did not start again:", r.stderr.strip()[-200:])
+            run("docker", "start", *[a for a in self.apps if a not in run("docker", "ps", "--format", "{{.Names}}").stdout.split()])
+            say("Running again:", ", ".join(self.apps))
+        self.apps = []
+        PAUSED.unlink(missing_ok=True)
+
+    def __exit__(self, *_):
+        self.back()
+
+
+def close(at, dev):
+    """Takes a drive folder away. When something still uses it, nothing has been erased yet."""
+    run("sync")
+    r = run("umount", at)
+    if r.returncode:
+        raise No(f"Something still uses {Path(at).name}: {r.stderr.strip()[-150:]}")
+    for _ in range(20):
+        left = holders(dev)
+        if not left:
+            return
+        time.sleep(.5)
+    run("mount", dev, at)
+    raise No(f"{Path(at).name} is still open in: {', '.join(sorted(left))}")
+
+
+def source(at):
+    return os.path.realpath(must("findmnt", "-nro", "SOURCE", at).strip())
+
+
+def erase(x, least=0):
+    """Empties one drive and makes one partition on it, a little smaller than the drive so that a new drive of the same
+    size always fits. Returns the partition."""
+    y = same(x)
+    dev = y["path"]
+    for a in arrays():
+        if not a["size"] and any(re.fullmatch(re.escape(y["kname"]) + r"p?\d*", m["part"]) for m in a["members"]):
+            must("mdadm", "--stop", a["dev"])  # only a leftover that never started
+    for b in blocks():
+        if b["path"] == dev:
+            for c in b.get("children") or []:
+                must("wipefs", "-a", "-q", c["path"])
+    must("wipefs", "-a", "-q", dev)
+    mb = (y["size"] // 1048576 - 100) // 100 * 100
+    if mb < least:
+        raise No(f"{x['name']} is too small.")
+    must("sfdisk", "-q", "--wipe", "always", "--wipe-partitions", "always", dev, text=f"label: gpt\nstart=1MiB, size={mb}MiB, type={RAID_PART if x.get('to_raid') else '0FC63DAF-8483-4772-8E79-3D69D8477DE4'}\n")
+    run("partprobe", dev)
+    run("udevadm", "settle", "-t", "15")
+    part = next((c["path"] for b in blocks() if b["path"] == dev for c in b.get("children") or []), None)
+    if not part:
+        raise No(f"{x['name']} did not take the new layout.")
+    say(f"Erased: {x['name']}")
+    return part
+
+
+def release(xs):
+    """Closes drive folders and removes them from the shares, the start-up list, the home screen and the Files app."""
+    ats = [x["at"] for x in xs if x["at"]]
+    if not ats:
+        return
+    shared = edit_shares(ats)
+    closed = []
+    try:
+        for x in xs:
+            if x["at"]:
+                close(x["at"], source(x["at"]))
+                closed.append(x["at"])
+        edit_fstab(ats)
+    except No:
+        for a in closed:
+            run("mount", a)
+        if shared and A.CONF.with_name("smb.conf.before-panel").exists():
+            A.save(A.sections(A.CONF.with_name("smb.conf.before-panel").read_text(encoding="utf-8")))
+        raise
+    edit_apps(ats)
+    for a in ats:
+        try:
+            Path(a).rmdir()
+        except OSError:
+            say(f"{a} is not empty underneath, so that folder stays")
+
+
+def move_in(dev, line, me):
+    """Storage goes from the system drive to its own drive. The old folder is only emptied when every file is there."""
+    new, moved = Path("/run/regnas-new-storage"), False
+    say("Moving the files in Storage to the new drive")
+    must("systemctl", "stop", "smbd")
+    try:
+        new.mkdir(exist_ok=True)
+        must("mount", dev, str(new))
+        os.chown(new, me.pw_uid, me.pw_gid)
+        new.chmod(0o770)
+        copy(A.STARTER, new)
+        if differs(A.STARTER, new):
+            raise No("Not every file arrived the same, so Storage stays where it was.")
+        must("umount", str(new))
+        must("umount", MAIN)
+        edit_fstab([MAIN], line)
+        must("mount", MAIN)
+        moved = True
+        for x in A.STARTER.iterdir():
+            shutil.rmtree(x) if x.is_dir() and not x.is_symlink() else x.unlink()
+        say("Compared: every file is the same")
+    finally:
+        if A.mounted(new):
+            run("umount", str(new))
+        if not moved:
+            if not starter():
+                edit_fstab([MAIN], f"{A.STARTER} {MAIN} none bind 0 0")
+            if not A.mounted(MAIN):
+                run("mount", MAIN)
+        run("systemctl", "start", "smbd")
+
+
+# ---------- the long jobs ----------
+def build(d):
+    kind, name = d.get("kind"), str(d.get("name") or "").strip()
+    if kind not in KINDS:
+        raise No("Unknown RAID type.")
+    level, fewest, title = KINDS[kind]
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{1,15}", name):
+        raise No("Use 2 to 16 letters, numbers or - for the name, starting with a letter.")
+    busy()
+    xs = chosen(d, fewest, 1 if kind == "single" else 8)
+    ats = [x["at"] for x in xs if x["at"]]
+    moving = name == "Storage" and starter()
+    if not moving and (name.lower() in [p.name.lower() for p in SRV.iterdir()] or any(str(n).lower() == name.lower() for n, _ in A.sections(A.CONF.read_text(encoding="utf-8")) if n) or any(Path(a).name.lower() == name.lower() for a in fstab())):
+        raise No("That name is already in use.")
+    if name.lower() in A.RESERVED:
+        raise No("That name can't be used.")
+    small = min(x["size"] for x in xs)
+    room = small * {"mirror": 1, "parity": len(xs) - 1, "stripe": len(xs), "single": 1}[kind]
+    full = [x for x in xs if x.get("files")]
+    keep = bool(d.get("keep"))
+    if moving and shutil.disk_usage(MAIN).used and int(must("du", "-s", "-B1", "-x", str(A.STARTER)).split()[0]) > room * .9:
+        raise No("The files in Storage don't fit on the new drive.")
+    store = None
+    if full and keep:
+        need = sum(x["used"] for x in full)
+        places = sorted(((shutil.disk_usage(a).free, a) for a in fstab() if A.mounted(a) and a not in ats and not (a == MAIN and starter())), reverse=True)
+        if not places or places[0][0] < need * 1.1 + 1e9:
+            raise No("No other drive has room to keep the files that are on these drives.")
+        if need > room * .9:
+            raise No("The files on these drives don't fit on the new one.")
+        store = Path(places[0][1]) / KEPT / time.strftime("%Y-%m-%d_%H%M%S")
+    say(f"{title}: {', '.join(x['name'] for x in xs)}")
+
+    if store:
+        for x in full:
+            say(f"Copying {human(x['used'])} from {Path(x['at']).name} to {store}")
+            copy(x["at"], store / Path(x["at"]).name)
+            if differs(x["at"], store / Path(x["at"]).name):
+                copy(x["at"], store / Path(x["at"]).name)
+                if differs(x["at"], store / Path(x["at"]).name):
+                    raise No("The copy of your files isn't the same as the original. Nothing was erased.")
+            say("Compared: every file is the same")
+        os.chmod(store.parent, 0o755)
+        write(store / "about.json", json.dumps({"size": sum(x["used"] for x in full), "from": [Path(a).name for a in ats], "to": name}), 0o644)
+
+    erased = False
+    try:
+        with Pause(ats, moving) as pause:
+            busy()
+            if store:  # what changed since, while nothing can write any more
+                edit = [n for n, b in A.sections(A.CONF.read_text(encoding="utf-8")) if A.mine(n, b) and any(A.option(b, "path").startswith(a) for a in ats)]
+                for n in edit:
+                    run("smbcontrol", "smbd", "close-share", n)
+                for x in full:
+                    long("rsync", "-aHAX", "--numeric-ids", "--delete", "--exclude=/lost+found", f"{x['at']}/", f"{store / Path(x['at']).name}/")
+                run("sync")
+            release(xs)
+            for x in xs:
+                x["to_raid"], x["label"], x["at"] = level is not None, Path(x["at"]).name, ""
+            erased = True
+            parts = [erase(x) for x in xs]
+            if level:
+                say("Making the RAID")
+                must("mdadm", "--create", f"/dev/md/{name}", "--run", "--metadata=1.2", f"--name={name}", f"--level={level}", f"--raid-devices={len(parts)}", *([] if level == "0" else ["--bitmap=internal"]), *parts)
+                run("udevadm", "settle", "-t", "15")
+                dev = os.path.realpath(f"/dev/md/{name}")
+                line = f"ARRAY /dev/md/{name} metadata=1.2 UUID={md_uuid(dev)}"
+                write(MDCONF, read(MDCONF) + "\n" + line + "\n")
+                must("systemctl", "start", "mdmonitor.service")
+            else:
+                dev = parts[0]
+            say("Making it ready for files")
+            long("mkfs.ext4", "-q", "-F", "-L", name, dev)
+            run("udevadm", "settle", "-t", "15")
+            uuid = must("blkid", "-s", "UUID", "-o", "value", dev).strip()
+            at, me = SRV / name, A.owner()
+            at.mkdir(exist_ok=moving)
+            # a RAID with a missing drive starts half a minute late, so it gets more time than a single drive
+            line = f"UUID={uuid} {at} ext4 defaults,noatime,nofail,x-systemd.device-timeout={90 if level else 15}s 0 2"
+            if moving:
+                move_in(dev, line, me)
+            else:
+                edit_fstab(add=line)
+                must("mount", str(at))
+            os.chown(at, me.pw_uid, me.pw_gid)
+            at.chmod(0o770)
+            if not moving:
+                edit_apps(add=name)
+                edit_shares(add=name)
+        if store:
+            say("Putting your files back")
+            tops = [f for x in full for f in x["folders"]]
+            together = len(tops) == len(set(t.lower() for t in tops)) and not {t.lower() for t in tops} & {t.lower() for t in contents(at)}
+            for x in full:
+                src, dst = store / x["label"], at if together else at / x["label"]
+                copy(src, dst)
+                if differs(src, dst):
+                    raise No(f"Not every file came back the same. The good copies are in {store}.")
+            os.chown(at, me.pw_uid, me.pw_gid)
+            at.chmod(0o770)
+            say(f"Compared: every file is the same. The copies stay in {store} until you delete them.")
+    except (No, OSError, StopIteration) as e:
+        say("STOPPED:", e)
+        if not erased:
+            say("Nothing was erased.")
+        elif store:
+            say(f"Your files are safe in {store}.")
+        raise No("It was not finished")
+    if level:
+        info({})
+        say(f"Done. {name} is ready to use." + ("" if level == "0" else " The protection is still being built in the background; you can use it meanwhile."))
+    else:
+        say(f"Done. {name} is ready to use.")
+
+
+def array(uuid):
+    a = next((a for a in arrays() if a["uuid"] and a["uuid"] == uuid and a["size"]), None)
+    if not a:
+        raise No("That RAID was not found.")
+    return a
+
+
+def tidy(a):
+    """Lets the RAID forget drives that failed or are gone."""
+    for word in ("failed", "detached"):
+        run("mdadm", a["dev"], "--remove", word)
+    run("udevadm", "settle", "-t", "10")
+
+
+def replace(d):
+    a = array(d.get("uuid"))
+    if not a["missing"]:
+        raise No("Every drive in this RAID is working, so there is nothing to replace.")
+    busy()
+    x = chosen(d, 1, 1)[0]
+    if x.get("files"):
+        raise No(f"{x['name']} still has files on it. Pick an empty drive.")
+    need = min(number(read(f"/sys/class/block/{m['part']}/size")) for m in a["members"] if not m["faulty"] and m["there"]) // 2048
+    if (x["size"] // 1048576 - 100) // 100 * 100 < need:
+        raise No(f"{x['name']} is too small. It has to be at least as big as the other drives in {a['name']}.")
+    say(f"New drive for {a['name']}: {x['name']}")
+    with Pause([x["at"]] if x["at"] else []):
+        release([x])
+    x.update(to_raid=True, at="")
+    part = erase(x, need)
+    tidy(a)
+    must("mdadm", a["dev"], "--add", part)
+    say("Added. Your files are being copied to it in the background, and you can keep using them.")
+
+
+def putback(d):
+    """The same drive again, for example after a new cable. It only gets what changed meanwhile."""
+    a = array(d.get("uuid"))
+    x = next((x for x in drives() if x["id"] and x["id"] == d.get("drive")), None)
+    if not a["missing"] or not x:
+        raise No("That drive was not found, or the RAID is already complete.")
+    mine = [m for m in a["members"] if m["faulty"] and x["raid"] == a["uuid"] and m["there"]]
+    if mine:
+        part = "/dev/" + next(m["part"] for m in mine if m["part"].startswith(x["kname"]))
+    elif x["old_raid"] == a["uuid"]:
+        part = next(c["path"] for b in blocks() if b["path"] == x["path"] for c in [b, *below(b)] if c.get("fstype") == "linux_raid_member")
+    else:
+        raise No("That drive does not belong to this RAID.")
+    tidy(a)
+    if run("mdadm", a["dev"], "--re-add", part).returncode:
+        must("mdadm", a["dev"], "--add", part)
+    return {"text": f"{x['name']} is back. {a['name']} is catching up."}
+
+
+def check(d):
+    a = array(d.get("uuid"))
+    if a["level"] == "raid0":
+        raise No("This type has no second copy to compare with.")
+    if a["action"] != "idle" or a["degraded"]:
+        raise No("It is busy or not complete. Try again when it is finished.")
+    fix = bool(d.get("repair")) and bool((load(CHECKS, {}).get(a["uuid"]) or {}).get("mismatch"))
+    Path(f"/sys/block/{Path(a['dev']).name}/md/sync_action").write_text("repair\n" if fix else "check\n")
+    if fix:
+        return {"text": f"Repairing {a['name']}. It can take hours, and you can keep using it."}
+    return {"text": f"Checking {a['name']}. It can take hours, and you can keep using it."}
+
+
+def remove(d):
+    a = array(d.get("uuid"))
+    if str(d.get("typed") or "").strip(QUOTES).casefold() != a["name"].casefold():
+        raise No("The name you typed doesn't match. Nothing was changed.")
+    busy()
+    at = a["at"]
+    if at and not a["open"]:
+        raise No("It isn't open, so its files can't be seen. Nothing was changed.")
+    if at:
+        why = lock(at, binds())
+        if why:
+            raise No(f"{a['name']} can't be removed: {low(why)}.")
+    elif [m for b in blocks() for x in [b, *below(b)] if x["path"] == a["dev"] for m in mounts(x)]:
+        raise No("Something else has it open.")
+    say(f"Removing {a['name']}")
+    with Pause([at] if at else []):
+        if at:
+            release([{"at": at}])
+        parts = ["/dev/" + m["part"] for m in a["members"] if m["there"]]
+        must("mdadm", "--stop", a["dev"])
+        run("udevadm", "settle", "-t", "10")
+        for p in parts:
+            must("mdadm", "--zero-superblock", p)
+            must("wipefs", "-a", "-q", p)
+        write(MDCONF, "\n".join(x for x in read(MDCONF).splitlines() if a["uuid"] not in x) + "\n")
+    mem = load(MEMORY, {})
+    mem.pop(a["uuid"], None)
+    write(MEMORY, json.dumps(mem), 0o600)
+    say("Done. Its drives are empty and can be used again.")
+
+
+def kept():
+    """Copies that an earlier build made of the files on erased drives."""
+    out = []
+    for at in fstab():
+        if A.mounted(at):
+            for p in sorted((Path(at) / KEPT).glob("20*")):
+                a = load(p / "about.json", {})
+                out.append({"id": p.name, "drive": Path(at).name, "size": a.get("size", 0), "from": a.get("from", []), "to": a.get("to", "")})
+    return out
+
+
+def drop_kept(d):
+    k = next((k for k in kept() if k["id"] == d.get("id") and k["drive"] == d.get("drive")), None)
+    if not k:
+        raise No("Those files were not found.")
+    if not k["to"] or not A.mounted(SRV / k["to"]):
+        raise No(f"{k['to'] or 'The new drive'} isn't open, so this may be the only copy. It stays.")
+    with open("/run/regnas-raid.lock", "w") as one:
+        try:
+            fcntl.flock(one, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise No("A RAID job is still running. Try again when it is finished.")
+        p = SRV / k["drive"] / KEPT / k["id"]
+        gone = p.rename(p.with_name("deleting-" + p.name))
+    must("systemd-run", "--quiet", "--collect", "-p", "Nice=10", "sh", "-c", 'rm -rf --one-file-system -- "$1" && rmdir --ignore-fail-on-non-empty -- "$2"', "sh", str(gone), str(p.parent))
+    return {"text": "The kept copy is being deleted"}
+
+
+def forget(d):
+    """Takes a RAID that is no longer there off the page."""
+    mem = load(MEMORY, {})
+    if d.get("uuid") not in mem or d["uuid"] in [a["uuid"] for a in arrays() if a["size"]]:
+        raise No("That RAID was not found.")
+    del mem[d["uuid"]]
+    write(MEMORY, json.dumps(mem), 0o600)
+    return {"text": "Taken off the list"}
+
+
+QUICK, LONG = {"raid": info, "raid-check": check, "raid-putback": putback, "raid-forget": forget, "raid-drop-kept": drop_kept}, {"build": build, "replace": replace, "remove": remove}
+
+if __name__ == "__main__":
+    word = sys.argv[1] if len(sys.argv) > 1 else ""
+    if word in QUICK:
+        try:
+            print(json.dumps({"ok": True, **QUICK[word](json.loads(sys.stdin.read() or "{}"))}))
+        except No as e:
+            print(json.dumps({"ok": False, "text": str(e)}))
+    elif word in LONG and len(sys.argv) == 3:
+        with open("/run/regnas-raid.lock", "w") as one:
+            try:
+                fcntl.flock(one, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                LONG[word](json.loads(sys.argv[2]))
+            except BlockingIOError:
+                sys.exit("Another RAID job is still running.")
+            except No as e:
+                say(str(e))
+                sys.exit(1)
+    else:
+        sys.exit("usage: regnas-raid " + ", ".join(QUICK) + "; long jobs: " + ", ".join(LONG))

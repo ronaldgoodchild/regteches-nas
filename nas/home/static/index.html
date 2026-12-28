@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Home</title>
+<style>
+*{box-sizing:border-box;margin:0}
+:root{--glass:rgba(24,48,92,.42);--line:rgba(255,255,255,.16);--dim:rgba(255,255,255,.72)}
+html,body{height:100%}
+body{font-family:Inter,"Segoe UI Variable","Segoe UI",system-ui,sans-serif;color:#fff;background:#12305c;overflow-x:hidden}
+#wall{position:fixed;inset:0;width:100%;height:100%;z-index:-1;object-fit:cover}
+img#wall{filter:brightness(.8)}
+a{color:inherit;text-decoration:none}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+:focus-visible{outline:3px solid #7cc0ff;outline-offset:3px;border-radius:14px}
+main{min-height:100%;display:flex;flex-direction:column;align-items:center;gap:36px;padding:28px 20px 170px}
+header{text-align:center}
+#pc{display:inline-block;padding:6px 24px;border-radius:24px;background:rgba(10,22,48,.62);border:1px solid var(--line);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);font-size:clamp(22px,3vw,30px);font-weight:700}
+h1{font-size:clamp(30px,5vw,48px);font-weight:700;letter-spacing:-.02em;margin-top:8px;text-shadow:0 2px 18px rgba(0,0,0,.35)}
+.widgets{display:flex;flex-wrap:wrap;justify-content:center;gap:28px}
+.w{width:270px;text-align:center;font-size:13px;text-shadow:0 1px 3px rgba(0,0,0,.9),0 0 9px rgba(0,0,0,.6)}
+.w>.tag{display:inline-block;padding:2px 11px;border-radius:11px;background:rgba(12,30,62,.55)}
+.card{display:block;width:100%;height:150px;margin-bottom:9px;padding:16px;border-radius:22px;background:var(--glass);border:1px solid var(--line);backdrop-filter:blur(22px) saturate(1.4);-webkit-backdrop-filter:blur(22px) saturate(1.4);box-shadow:0 12px 34px rgba(0,0,0,.28);text-align:left}
+.files{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:9px}
+.files a{display:flex;align-items:center;gap:8px;padding:0 9px;border-radius:14px;background:rgba(255,255,255,.08);font-size:12.5px}
+.files a:hover,.pill:hover{background:rgba(255,255,255,.18)}
+.files svg{width:32px;height:32px;flex:none}
+.lbl{color:var(--dim);font-size:13px}
+.big{font-size:26px;font-weight:700;margin-top:4px;white-space:nowrap}
+.big small{font-size:13px;font-weight:500;color:var(--dim)}
+.bar{height:7px;border-radius:9px;background:rgba(255,255,255,.2);overflow:hidden;margin-top:10px}
+.bar i{display:block;height:100%;min-width:7px;border-radius:9px;background:#fff;transition:width .5s}
+.pills{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;padding:9px}
+.pill{border-radius:40px;background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.1);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;font-size:12px}
+.pill:disabled{opacity:.6;cursor:wait}
+.pill svg{width:22px;height:22px;margin-bottom:3px}
+.pill b{font-size:13.5px;font-variant-numeric:tabular-nums}
+#apps{display:grid;grid-template-columns:repeat(6,1fr);gap:28px 24px;width:min(860px,100%)}
+.app{display:flex;flex-direction:column;align-items:center;gap:9px;font-size:13.5px;text-align:center;text-shadow:0 1px 6px rgba(0,0,0,.75);border-radius:16px}
+.ico{position:relative;width:68px;height:68px;border-radius:17px;display:grid;place-items:center;background:#fff;box-shadow:0 8px 20px rgba(0,0,0,.32);font-size:36px;transition:transform .16s}
+.app:hover .ico{transform:scale(1.08)}
+.ico img{width:46px;height:46px;object-fit:contain}
+/* only apps that answer are shown */
+.app.off{display:none!important}
+#none{display:none;text-shadow:0 1px 6px #000}
+footer{font-size:12px;text-shadow:0 1px 4px #000}
+.bottom{position:fixed;left:0;right:0;bottom:16px;display:flex;flex-direction:column;align-items:center;gap:12px;pointer-events:none}
+.bottom>*{pointer-events:auto}
+#search{display:flex;align-items:center;gap:8px;padding:8px 14px;border-radius:20px;background:rgba(14,28,54,.72);border:1px solid var(--line);backdrop-filter:blur(18px);font-size:13px}
+#search input{width:130px;background:none;border:0;color:#fff;font:inherit;outline:0}
+#search:focus-within{border-color:#7cc0ff}
+#search input::placeholder,#search kbd{color:var(--dim);font-family:inherit}
+#dock{display:flex;gap:12px;padding:11px;border-radius:25px;background:rgba(16,32,62,.5);border:1px solid var(--line);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);box-shadow:0 14px 36px rgba(0,0,0,.4)}
+#dock>*{padding:0;position:relative;display:block;width:54px;height:54px;transition:transform .16s;transform-origin:bottom}
+#dock>*:hover{transform:scale(1.2)}
+#dock svg{width:100%;height:100%;display:block}
+#dock span{position:absolute;bottom:calc(100% + 9px);left:50%;transform:translateX(-50%);padding:4px 9px;border-radius:9px;background:rgba(8,18,38,.92);font-size:12px;white-space:nowrap;opacity:0;pointer-events:none}
+#dock>*:hover span,#dock>*:focus-visible span{opacity:1}
+dialog{margin:auto;width:min(1120px,calc(100% - 28px));max-height:92vh;padding:22px 24px 26px;border-radius:26px;color:#fff;background:rgba(14,30,60,.94);border:1px solid var(--line);box-shadow:0 30px 80px rgba(0,0,0,.6)}
+dialog{color-scheme:dark;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.3) transparent}
+dialog::backdrop{background:rgba(4,12,28,.5);backdrop-filter:blur(5px)}
+dialog h2{font-size:21px;display:flex;justify-content:space-between;align-items:center}
+dialog h2 button{width:34px;height:34px;border-radius:50%;background:rgba(255,255,255,.13);font-size:16px}
+dialog h2{position:sticky;top:-22px;z-index:2;margin:-22px -24px 0;padding:18px 24px 14px;background:#0f2144;gap:12px}
+#pill{margin-right:auto;padding:4px 13px;border-radius:13px;background:#1f7a4d;font-size:13px;font-weight:600}
+#pill.warn{background:#8a5a00}#pill.bad{background:#a32638}
+#rows h3{margin:24px 0 10px;font-size:15px}#rows h3 small{font-weight:500;color:var(--dim);font-size:13px;margin-left:8px}
+.issue{display:grid;grid-template-columns:auto 1fr auto;gap:2px 12px;align-items:center;padding:12px 15px;border-radius:14px;background:rgba(255,184,77,.13);border-left:4px solid #ffb84d;margin-top:9px;font-size:14px}
+.issue.bad{background:rgba(255,92,112,.16);border-color:#ff5c70}.issue.info{background:rgba(124,192,255,.12);border-color:#7cc0ff}.issue.ok{background:rgba(93,255,184,.1);border-color:#4fd69a}
+.issue p{grid-column:2;color:var(--dim);font-size:13px;line-height:1.45}.issue time{color:var(--dim);font-size:12px}
+.small{padding:5px 12px;border-radius:12px;background:rgba(255,255,255,.14);font-size:12.5px;white-space:nowrap}.small:hover{background:rgba(255,255,255,.26)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
+.tile{padding:13px 15px;border-radius:16px;background:rgba(255,255,255,.07);font-size:13px;color:var(--dim);line-height:1.5;min-width:0}
+.tile b{display:block;color:#fff;font-size:20px;line-height:1.3;font-variant-numeric:tabular-nums}.tile.alert{box-shadow:inset 0 0 0 1.5px #ffb84d}
+.tile b.name{font-size:14.5px}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th{text-align:left;font-weight:500;color:var(--dim);font-size:12.5px;padding:5px 10px}
+td{padding:8px 10px;border-top:1px solid rgba(255,255,255,.09);font-variant-numeric:tabular-nums}
+th.n,td.n{text-align:right}td.dim{color:var(--dim)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:9px;background:#4fd69a}.dot.bad{background:#ff5c70}.dot.warn{background:#ffb84d}.dot.off{background:#8fa0bd}
+.chips{display:flex;flex-wrap:wrap;gap:8px}.chips span{padding:6px 13px;border-radius:13px;background:rgba(255,255,255,.07);font-size:13px}
+.log{list-style:none;padding:0;font-size:13.5px;line-height:1.95}.log time{display:inline-block;min-width:120px;color:var(--dim)}
+.badge{position:absolute!important;top:-5px!important;right:-5px;left:auto!important;bottom:auto!important;transform:none!important;opacity:1!important;min-width:21px;height:21px;padding:0 6px!important;border-radius:11px!important;background:#e0364d!important;font-weight:700;line-height:21px;text-align:center}.badge.warn{background:#c27a00!important}
+@media(max-width:640px){.hide{display:none}dialog{padding:18px 14px}dialog h2{top:-18px;margin:-18px -14px 0;padding:14px;font-size:17px}table{font-size:12.5px;table-layout:fixed}th,td{padding:8px 4px}th:first-child{width:43%}td{overflow-wrap:anywhere}.tiles{grid-template-columns:1fr 1fr}.log time{display:block;line-height:1.2;margin-top:8px}}
+.bar i.warn{background:#ffb84d}
+#stale{display:none;padding:7px 15px;border-radius:14px;background:#8f2430;font-size:13px}
+@media(max-width:760px){#apps{grid-template-columns:repeat(4,1fr);gap:22px 8px}.w{width:min(330px,100%)}#dock{gap:7px;padding:8px;border-radius:21px}#dock>*{width:47px;height:47px}#search kbd{display:none}}
+@media(max-width:420px){#apps{grid-template-columns:repeat(3,1fr)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+#first{display:flex;gap:14px;align-items:center;margin:0 0 20px;padding:14px 18px;border-radius:18px;background:#7a4b00;border:1px solid #ffb84d;color:#fff;text-decoration:none;font-size:14px}#first b{display:block;font-size:15.5px}#first[hidden]{display:none}
+</style>
+</head>
+<body>
+<svg id="wall" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice" aria-hidden="true"></svg>
+<main>
+  <header>
+    <p id="pc">🖥️ My server</p>
+    <h1 id="hello">Welcome.</h1>
+  </header>
+  <a id="first" hidden>🔑 <span><b>Choose your own password</b> You are still using the starting password. Open the Control Panel to change it.</span></a>
+  <div id="stale" role="status">Live numbers are not updating. The server is not answering.</div>
+  <section class="widgets" aria-label="Widgets">
+    <div class="w"><div class="card files" id="folders"></div><span class="tag">Files</span></div>
+    <div class="w"><button class="card" data-usage><div class="lbl">Storage</div><div class="big"><span id="used">-</span> <small id="total"></small></div><div class="lbl" id="left" style="margin-top:22px">&nbsp;</div><div class="bar"><i id="sbar" style="width:0"></i></div></button><span class="tag">Storage</span></div>
+    <div class="w"><div class="card pills">
+      <button class="pill" data-usage><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg><span class="lbl">CPU</span><b id="cpu">-</b></button>
+      <button class="pill" data-usage><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 17v3m5-3v3m5-3v3M8 11v2m4-2v2m4-2v2"/></svg><span class="lbl">Memory</span><b id="mem">-</b></button>
+      <button class="pill" data-usage><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M14 14.8V5a2.5 2.5 0 0 0-5 0v9.8a4.5 4.5 0 1 0 5 0Z"/></svg><span class="lbl">CPU temp</span><b id="temp">-</b></button>
+    </div><span class="tag">Live Usage</span></div>
+    <div class="w"><div class="card pills">
+      <button class="pill" data-speed title="Test now"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v15m-6-6 6 6 6-6"/></svg><span class="lbl">Download</span><b id="down">-</b></button>
+      <button class="pill" data-speed title="Test now"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V5m-6 6 6-6 6 6"/></svg><span class="lbl">Upload</span><b id="up">-</b></button>
+      <button class="pill" data-speed title="Test now"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7v5l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z"/></svg><span class="lbl">Ping</span><b id="ping">-</b></button>
+    </div><span class="tag" id="sptag">Speed Test</span></div>
+  </section>
+  <section id="apps" aria-label="Apps"></section>
+  <p id="none">No app matches that search.</p>
+  <footer>REGTeches · Ronald Goodchild</footer>
+</main>
+<div class="bottom">
+  <label id="search">🔍 <input type="search" placeholder="Search apps" aria-label="Search apps"><kbd>Ctrl K</kbd></label>
+  <nav id="dock" aria-label="Dock"></nav>
+</div>
+<dialog id="usage" aria-labelledby="ut"><h2><span id="ut">🖥️ NOC</span><span id="pill"></span><button aria-label="Close">✕</button></h2><div id="rows"></div></dialog>
+<script>
+const $=s=>document.querySelector(s),NS='http://www.w3.org/2000/svg';
+// Browsers trust the server's certificate only at its Tailscale name. When this device can reach that name, secure links use it.
+let safe='';const secure=()=>safe||location.hostname;
+async function checkName(name){if(!name||name===location.hostname)return;let ok='';try{await fetch(`https://${name}:9444/ping`,{mode:'no-cors',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(4000)});ok=name}catch(e){}
+ if(ok!==safe){const old=secure();safe=ok;for(const a of document.querySelectorAll('a[href^="https://"]')){const u=new URL(a.href);if(u.hostname===old&&['9443','9444','9090'].includes(u.port)){u.hostname=secure();a.href=u.href}}
+ relink()}}
+const relink=()=>{for(const a of document.querySelectorAll('a[data-u]'))a.href=link(a.dataset.u)};
+const watchName=name=>{checkName(name);setInterval(()=>{if(!document.hidden)checkName(name)},60000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkName(name)})};
+// Apps also have an https address at that name (secure_ports). A speed test (direct_ports) stays on the shortest way.
+const link=u=>{const m=u.match(/^http:\/\/\{host\}:(\d+)(.*)/),s=m&&(cfg.secure_ports||{})[m[1]],direct=(cfg.direct_ports||[]).includes(+(m&&m[1]))&&location.hostname!==cfg.trusted;return s&&!direct&&cfg.trusted&&secure()===cfg.trusted?`https://${cfg.trusted}:${s}${m[2]}`:u.replace('{host}',u.startsWith('https:')?secure():location.hostname)};
+const point=(a,u)=>{a.dataset.u=u;a.href=link(u)};
+const el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.textContent=h;return e};
+const size=b=>{const u=['B','KB','MB','GB','TB'];let i=0;while(b>=1000&&i<4){b/=1000;i++}return b.toFixed(b<10&&i>2?2:b<100&&i>2?1:0)+' '+u[i]};
+const rich=(a,b,body)=>`<svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="g${a.slice(1)}" x2="0" y2="1"><stop stop-color="${a}"/><stop offset="1" stop-color="${b}"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g${a.slice(1)})"/>${body}</svg>`;
+const DOCK={
+ files:rich('#ffb05c','#c2378f','<path d="M14 21a4 4 0 0 1 4-4h9l5 5h14a4 4 0 0 1 4 4v3H14z" fill="#fff"/><path d="M12 28h40l-3 18a4 4 0 0 1-4 3H19a4 4 0 0 1-4-3z" fill="#ffe3c4"/>'),
+ photos:rich('#2fa084','#12473d','<rect x="13" y="16" width="38" height="32" rx="4" fill="#fff"/><path d="M17 43l10-13 7 8 5-6 8 11z" fill="#2b7a68"/><circle cx="41" cy="24" r="3.5" fill="#ffb84d"/>'),
+ store:rich('#3b9bff','#1546c0','<path d="M17 24h30l3 25H14z" fill="#fff"/><path d="M24 30v-9a8 8 0 0 1 16 0v9" fill="none" stroke="#9cc8ff" stroke-width="4" stroke-linecap="round"/>'),
+ terminal:rich('#4a5568','#10151f','<path d="M17 22l11 10-11 10M33 43h14" fill="none" stroke="#7dffb0" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>'),
+ settings:rich('#a9b4c6','#4d5a70','<g stroke="#fff" stroke-width="5" stroke-linecap="round"><path d="M15 22h34M15 32h34M15 42h34"/></g><g fill="#fff" stroke="#5f6d85" stroke-width="3"><circle cx="26" cy="22" r="6"/><circle cx="41" cy="32" r="6"/><circle cx="23" cy="42" r="6"/></g>'),
+ usage:rich('#14503f','#06201b','<path d="M10 36h10l5-17 8 29 7-21 4 9h10" fill="none" stroke="#5dffb8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>')};
+const MINI={down:'<path d="M16 14v9m-4-4 4 4 4-4"/>',doc:'<path d="M12 16h8m-8 4h8m-8 4h5"/>',photo:'<path d="m10 24 5-6 3 3 2-2 3 5z"/>',video:'<path d="m14 15 7 4.500-7 4.500z"/>'};
+const folder=g=>`<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 9a3 3 0 0 1 3-3h7l3 3h10a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z" fill="#1d4f97"/><path d="M3 13h26v11a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z" fill="#2f74cf"/><g fill="none" stroke="#fff" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round">${MINI[g]||''}</g></svg>`;
+
+// Wallpaper: drawn here, so nothing is downloaded. Put a wallpaper.jpg in static/ to use a photo.
+function drawWall(){
+ let seed=11;const rnd=()=>(seed=(seed*16807)%2147483647)/2147483647;
+ const ridge=(base,amp,rough)=>{let p=[[0,base-amp*rnd()],[420,base-amp*(.5+rnd()*.5)],[860,base-amp*rnd()*.6],[1220,base-amp*(.6+rnd()*.4)],[1600,base-amp*rnd()]];
+  for(let k=0,a=amp*rough;k<6;k++,a*=.52){const q=[p[0]];for(let i=1;i<p.length;i++){const m=p[i-1],n=p[i];q.push([(m[0]+n[0])/2,(m[1]+n[1])/2+(rnd()-.5)*a],n)}p=q}return p};
+ const path=p=>'M'+p.map(a=>a.map(v=>v.toFixed(1)).join(' ')).join('L')+'L1600 640L0 640Z';
+ const far=ridge(470,230,.75),mid=ridge(560,150,.6),near=ridge(625,95,.5);
+ const line=far.map(([x,y])=>{const d=Math.max(0,(430-y)*(.35+rnd()*.5));return[x,y+d]});const snow='M'+far.map(a=>a.map(v=>v.toFixed(1)).join(' ')).join('L')+'L'+line.reverse().map(a=>a.map(v=>v.toFixed(1)).join(' ')).join('L')+'Z';
+ let clouds='';for(let i=0;i<13;i++)clouds+=`<ellipse cx="${rnd()*1600|0}" cy="${40+rnd()*250|0}" rx="${150+rnd()*260|0}" ry="${6+rnd()*17|0}" opacity="${(.12+rnd()*.24).toFixed(2)}"/>`;
+ let glints='';for(let i=0;i<70;i++){const y=655+rnd()*335;glints+=`<rect x="${rnd()*1600|0}" y="${y|0}" width="${30+rnd()*(y-600)*.6|0}" height="1.500" opacity="${(.05+rnd()*.15).toFixed(2)}"/>`}
+ $('#wall').innerHTML=`<defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="#1c5fc0"/><stop offset=".6" stop-color="#6fb0ee"/><stop offset="1" stop-color="#d9ecfb"/></linearGradient><linearGradient id="fa" x2="0" y2="1"><stop stop-color="#c3dcf5"/><stop offset=".45" stop-color="#6d97c6"/><stop offset="1" stop-color="#4a78ad"/></linearGradient><linearGradient id="mi" x2="0" y2="1"><stop stop-color="#48699a"/><stop offset="1" stop-color="#2a4672"/></linearGradient><linearGradient id="ne" x2="0" y2="1"><stop stop-color="#5a4a45"/><stop offset="1" stop-color="#2a2a33"/></linearGradient><linearGradient id="wa" x2="0" y2="1"><stop stop-color="#2b6cb0" stop-opacity=".3"/><stop offset="1" stop-color="#071b3b" stop-opacity=".93"/></linearGradient><filter id="soft" x="-20%" y="-200%" width="140%" height="500%"><feGaussianBlur stdDeviation="14 6"/></filter><filter id="rip"><feGaussianBlur stdDeviation="5 2"/></filter><clipPath id="lake"><rect y="640" width="1600" height="360"/></clipPath><g id="land"><rect width="1600" height="640" fill="url(#sky)"/><g fill="#fff" filter="url(#soft)">${clouds}</g><path d="${path(far)}" fill="url(#fa)"/><path d="${snow}" fill="#fff" opacity=".85"/><path d="${path(mid)}" fill="url(#mi)"/><path d="${path(near)}" fill="url(#ne)"/></g></defs><use href="#land"/><g clip-path="url(#lake)"><use href="#land" transform="translate(0 1280) scale(1 -1)" filter="url(#rip)"/><rect y="640" width="1600" height="360" fill="url(#wa)"/><g fill="#fff">${glints}</g></g>`}
+
+let cfg,last;
+const greet=()=>{const h=new Date().getHours();$('#hello').textContent=`Good ${h>=5&&h<12?'morning':h>=12&&h<18?'afternoon':'evening'}${cfg.name?', '+cfg.name:''}.`};
+function addApp(p){const a=el('a','app');point(a,p.url);if(!p.same_tab){a.target='_blank';a.rel='noopener'}a.dataset.name=p.name;const i=el('span','ico');if(p.color)i.style.background=p.color;
+  if(p.icon){const m=el('img');m.src='icons/'+p.icon;m.alt='';m.onerror=()=>{m.remove();i.textContent=p.name[0];i.style.color='#1d4f97'};i.append(m)}else i.textContent=p.emoji||p.name[0];
+  a.append(i,el('span','name',p.name));$('#apps').append(a);return a}
+// apps installed from the App Store get an icon while they are running
+function syncStore(all){const up=Object.fromEntries(Object.entries(all).filter(([,p])=>p.web));const old=syncStore.el||={};for(const n in up){if(old[n])continue;const p=up[n];old[n]=addApp({name:p.title,url:(p.https?'https':'http')+'://{host}:'+p.port+'/',icon:p.icon,emoji:p.emoji});q.oninput()}for(const n in old)if(!up[n]){old[n].remove();delete old[n]}}
+function build(){if(cfg.host){$('#pc').textContent='🖥️ '+cfg.host;document.title=cfg.host+' - Home'}$('#first').href='https://'+location.hostname+':9444/';
+ greet();setInterval(greet,60000);
+ for(const f of cfg.folders){const a=el('a');point(a,f.url);a.target='_blank';a.rel='noopener';a.innerHTML=folder(f.glyph);a.append(f.name);$('#folders').append(a)}
+ for(const p of cfg.apps)addApp(p);
+ for(const d of cfg.dock){const a=el(d.action?'button':'a');if(d.action){a.onclick=openUsage;a.dataset.noc=d.name}else{point(a,d.url);if(!d.same_tab){a.target='_blank';a.rel='noopener'}}a.setAttribute('aria-label',d.name);a.innerHTML=DOCK[d.glyph]||'';a.append(el('span','',d.name));$('#dock').append(a)}
+ if(cfg.wallpaper){const m=el('img');m.id='wall';m.alt='';m.src='wallpaper.jpg';$('#wall').replaceWith(m)}else drawWall()}
+let H=null;
+const span=s=>{const m=Math.floor(s/60);return m<1?'just now':m<60?m+' min':m<2880?Math.floor(m/60)+' h':Math.floor(m/1440)+' days'};
+const when=t=>{const d=new Date(t*1000),h=d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});return d.toDateString()===new Date().toDateString()?'Today '+h:d.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'})+' '+h};
+const portainer=(id,p)=>`https://${secure()}:9443/#!/${cfg.portainer_env}/docker/containers/${id}${p||''}`;
+const out=(text,href)=>{const a=el('a','small',text);a.href=href;a.target='_blank';a.rel='noopener';return a};
+function tile(label,value,note,pct,alert){const d=el('div','tile'+(alert?' alert':''),label);d.append(el('b','',value));if(note)d.append(note);if(pct!=null){const b=el('div','bar'),i=el('i',alert?'warn':'');i.style.width=Math.min(100,pct)+'%';b.append(i);d.append(b)}return d}
+const head=(text,note)=>{const h=el('h3','',text);if(note)h.append(el('small','',note));return h};
+const grid=(...k)=>{const g=el('div','tiles');g.append(...k);return g};
+function issue(p){const d=el('div','issue '+p.level);d.append(el('span','',{bad:'🔴',warn:'🟠',info:'🔵',ok:'✅'}[p.level]),el('b','',p.title));
+ if(p.container)d.append(out('Read log',portainer(p.container,'/logs')));else d.append(el('time','',p.since?'for '+span(Date.now()/1000-p.since).replace('just now','a moment'):''));if(p.tip)d.append(el('p','',p.tip));return d}
+function boxes(list){const t=el('table'),hr=el('tr');for(const[h,c]of[['Container'],['Status'],['CPU','n'],['Memory','n'],['Up for','n hide'],['','n hide']])hr.append(el('th',c,h));t.append(hr);
+ const rank=c=>c.state!=='running'?(c.state==='exited'&&!c.exit&&!c.auto?3:0):c.health==='unhealthy'?1:2;
+ for(const c of[...list].sort((a,b)=>rank(a)-rank(b)||a.name.localeCompare(b.name))){const r=el('tr'),run=c.state==='running',done=c.state==='exited'&&!c.exit&&!c.auto,bad=run?c.health==='unhealthy':!done,a=el('td');
+  a.append(el('i','dot'+(bad?' bad':done?' off':c.health==='starting'?' warn':'')),c.name);const l=el('td','n hide');l.append(out('Open',portainer(c.id)));
+  r.append(a,el('td','dim',run?(c.health==='unhealthy'?'Not healthy':c.health==='starting'?'Starting':'Running'):done?'Finished':c.state==='restarting'?'Crashing':'Down'),el('td','n',c.cpu!=null?c.cpu+'%':'-'),el('td','n',c.mem!=null?size(c.mem):'-'),el('td','n hide dim',run?span(Date.now()/1000-c.started):'-'),l);t.append(r)}return t}
+function rows(){const s=last,pill=$('#pill');if(!s)return;const k=[],h=H;
+ if(!h||!h.machine||h.age>90){pill.className='bad';pill.textContent=h?'Health check stopped':'Loading';if(h)k.push(issue({level:'bad',title:'The health check on the server is not reporting',tip:'Only the basic numbers below are current. Look at regnas-health under Settings > Services.'}));}
+ const full=h&&h.machine;
+ if(full&&h.age<=90){const b=h.problems.filter(p=>p.level==='bad').length,w=h.problems.filter(p=>p.level==='warn').length;pill.className=b?'bad':w?'warn':'';pill.textContent=b?`${b} problem${b>1?'s':''}${w?`, ${w} to check`:''}`:w?`${w} to check`:'All good';
+  if(h.problems.length)k.push(...h.problems.map(issue));else k.push(issue({level:'ok',title:'Everything is working',tip:'No problems found on this machine.'}))}
+ const up=s.uptime,hr=Math.floor(up/3600),n=full&&h.network;
+ k.push(head('Machine',full?`${h.machine.os} · kernel ${h.machine.kernel}`:''),grid(
+  tile('Processor',s.cpu+'%',`${s.cores} threads`+(full?` · load ${h.machine.load[0]}`:''),s.cpu,s.cpu>90),
+  tile('Memory',size(s.mem_used),'of '+size(s.mem_total),100*s.mem_used/s.mem_total,s.mem_used/s.mem_total>.9),
+  tile('Processor temperature',s.cpu_temp!=null?s.cpu_temp+'°C':'n/a',s.cpu_temp>=85?'Hot':'Normal',null,s.cpu_temp>=85),
+  ...(n?[tile('Network',n.internet?'Online':'No internet',`${n.ip}${n.speed>0?` · ${n.speed} Mb/s`:''}`+(n.down!=null?` · ↓ ${size(n.down)}/s ↑ ${size(n.sent)}/s`:''),null,!n.internet)]:[]),
+  tile('Running for',hr>=48?Math.floor(hr/24)+' days':hr+' hours','since '+when(Date.now()/1000-up))));
+ if(full&&h.containers){const c=h.containers,r=c.filter(x=>x.state==='running').length,off=c.filter(x=>x.state!=='running'&&(x.exit||x.auto||x.state!=='exited')).length;k.push(head('Containers',`${r} running · ${off} down`),boxes(c))}
+ k.push(head('Drives'),grid(...(full?h.drives:s.drives).map(d=>{if(!d.online)return tile('Not connected',d.name,'',null,true);const hot=d.temp>=(d.name==='System drive'?70:50),pc=100*d.used/d.total,x=tile('',d.name,`${size(d.used)} of ${size(d.total)}`+(d.temp!=null?` · ${d.temp}°C`:''),pc,hot||pc>=85||d.passed===false||(full&&h.problems.some(p=>p.key.endsWith(':'+d.name))));x.querySelector('b').className='name';
+  if(d.model){const y=el('div','',`${d.passed===false?'⚠️ Failing':d.passed?'Healthy':'Health unknown'}${d.hours?` · ${(d.hours/8766).toFixed(1)} years of use`:''}`);y.style.marginTop='8px';x.append(y)}return x})));
+ if(full){const u=h.slow;k.push(head('Backups and updates'),grid(...h.jobs.map(j=>tile(j.name,j.running?'Running now':!j.ok?'Failed':j.last?'OK':'Not run yet',(j.last?'Last: '+when(j.last):'')+(j.next?` · Next: ${when(j.next)}`:''),null,!j.ok)),
+   tile('System updates',u.updates?u.updates.all?u.updates.all+' waiting':'Up to date':'Unknown',u.reboot?'Restart needed':'No restart needed',null,u.reboot),
+   tile('App updates',u.app_updates?u.app_updates.length?u.app_updates.length+' available':'Up to date':'Unknown','Checked every morning'),
+   ));
+  const ch=el('div','chips');for(const v of h.services){const c=el('span');c.append(el('i','dot'+(v.ok?'':' bad')),v.name);ch.append(c)}k.push(head('Services'),ch);
+  const lg=el('ul','log');for(const e of h.events.slice(0,12)){const li=el('li');li.append(el('time','',when(e.at)),el('i','dot'+({bad:' bad',warn:' warn',info:' off'}[e.level]||'')),e.text);lg.append(li)}k.push(head('What happened'),h.events.length?lg:el('p','lbl','Nothing to report yet.'))}
+ $('#rows').replaceChildren(...k)}
+async function loadHealth(){try{const r=await fetch('api/health',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;H=await r.json()}catch(e){if(H)H.age=999}if($('#usage').open)rows()}
+function openUsage(){rows();if(!$('#usage').open)$('#usage').showModal();loadHealth()}
+function badge(h){const b=$('#dock [data-noc]');if(!b)return;let i=b.querySelector('.badge');const n=h.bad||h.warn;if(!n){if(i)i.remove();b.setAttribute('aria-label',b.dataset.noc);return}if(!i){i=el('span','badge');b.append(i)}i.className='badge'+(h.bad?'':' warn');i.textContent=n;b.setAttribute('aria-label',`${b.dataset.noc}, ${n} to look at`)}
+const clock=t=>new Date(t*1000).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
+let asked=0;
+function speed(p){if(p.running||p.at>asked||Date.now()/1000-asked>20)asked=0;p={...p,running:p.running||asked>0};document.querySelectorAll('[data-speed]').forEach(b=>b.disabled=p.running);const n=(v,u)=>v==null?'-':(v<10?v.toFixed(1):Math.round(v))+' '+u;$('#down').textContent=n(p.down,'Mb');$('#up').textContent=n(p.up,'Mb');$('#ping').textContent=n(p.ping,'ms');$('#sptag').title=p.server?'Measured with '+p.server:'';
+  $('#sptag').textContent='Speed Test'+(p.running?' · testing…':p.at?' · '+clock(p.at):p.failed?' · no answer':'')}
+async function tick(){try{const r=await fetch('api/stats'+(document.hidden?'':'?visible'),{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const s=last=await r.json();
+  let d=s.drives.filter(x=>x.online&&x.name!=='System drive');if(d.some(x=>!x.starter))d=d.filter(x=>!x.starter);const _=0,sum=k=>d.reduce((a,x)=>a+x[k],0),used=sum('used'),total=sum('total');
+  $('#used').textContent=size(used);$('#total').textContent='/ '+size(total);$('#left').textContent=size(sum('free'))+' left';$('#sbar').style.width=(total?100*used/total:0)+'%';
+  $('#cpu').textContent=s.cpu+'%';$('#mem').textContent=size(s.mem_used);$('#temp').textContent=s.cpu_temp!=null?s.cpu_temp+'°C':'n/a';
+  document.querySelectorAll('.app').forEach(a=>a.classList.toggle('off',s.status[a.dataset.name]===false));
+  speed(s.speed||{});if(JSON.stringify(s.secure_ports)!==JSON.stringify(cfg.secure_ports)){cfg.secure_ports=s.secure_ports;relink()}syncStore(s.store);
+  badge(s.health);$('#first').hidden=!s.first;if($('#usage').open)loadHealth();$('#stale').style.display='none'}catch(e){$('#stale').style.display='block'}
+ setTimeout(tick,document.hidden?15000:3000)}
+document.querySelectorAll('[data-usage]').forEach(b=>b.onclick=openUsage);
+document.querySelectorAll('[data-speed]').forEach(b=>b.onclick=async()=>{asked=Date.now()/1000;speed(last?.speed||{});
+  try{const r=await fetch('api/speedtest',{method:'POST',headers:{'Content-Type':'application/json','X-RegNAS':'install'},body:'{}',signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0}
+  catch(e){asked=0;speed(last?.speed||{});$('#sptag').textContent='Speed Test · could not start'}});
+$('#usage h2 button').onclick=()=>$('#usage').close();
+$('#usage').onclick=e=>{if(e.target===$('#usage'))$('#usage').close()};
+const q=$('#search input'),shown=()=>[...document.querySelectorAll('.app')].filter(a=>!a.classList.contains('off')&&a.style.display!=='none');
+q.oninput=()=>{const t=q.value.trim().toLowerCase();document.querySelectorAll('.app').forEach(a=>a.style.display=a.dataset.name.toLowerCase().includes(t)?'':'none');$('#none').style.display=shown().length?'none':'block'};
+q.onkeydown=e=>{if(e.key==='Enter'&&q.value.trim()&&shown()[0])shown()[0].click();if(e.key==='Escape'){q.value='';q.oninput();q.blur()}};
+addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();q.focus()}});
+fetch('api/config').then(r=>r.json()).then(c=>{cfg=c;build();watchName(c.trusted);tick().then(()=>{if(location.hash==='#noc')openUsage()})}).catch(()=>{$('#hello').textContent='The dashboard settings could not be loaded.'});
+</script>
+</body>
+</html>

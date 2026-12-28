@@ -1,0 +1,15 @@
+# REGTeches NAS - the file manager (Ronald Goodchild)
+name: files
+services:
+  files:
+    image: gtstef/filebrowser:stable
+    container_name: files
+    restart: always
+    user: "__UID__:__GID__"
+    environment:
+      TZ: __TZ__
+    ports:
+      - "8085:80"
+    volumes:
+      - ./data:/home/filebrowser/data
+      - /srv/Storage:/srv/Storage

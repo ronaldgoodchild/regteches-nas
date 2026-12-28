@@ -1,0 +1,34 @@
+#!/bin/bash
+# REGTeches NAS - nightly backup of the app settings (Ronald Goodchild)
+# Saves /opt/stacks, the Docker volumes and the settings of this server to Backups on Storage.
+# Containers are stopped briefly so their databases are copied safely. Your own files are not in it.
+set -uo pipefail
+DRIVE=/srv/Storage
+DEST=$DRIVE/Backups/settings
+KEEP_DAYS=14
+OUT=$DEST/regnas-$(date +%Y%m%d-%H%M%S).tar.zst
+TMP=$OUT.partial
+STOPPED=()
+restart(){ if ((${#STOPPED[@]})); then docker start "${STOPPED[@]}" >/dev/null 2>&1 || { sleep 3; docker start "${STOPPED[@]}" >/dev/null; } || return 1; STOPPED=(); fi; }
+finish(){ rc=$?; restart || rc=1; rm -f "$TMP"
+  if ((rc)); then echo "BACKUP FAILED rc=$rc"; for i in 1 2 3; do sleep 5; curl -fs -m 3 http://127.0.0.1:8090/v1/health >/dev/null && break; done
+    /usr/local/sbin/regnas-notify backups high warning "$(hostname): The backup FAILED" "Open Task Scheduler in the Control Panel and look at its log." || echo "alert not sent"; fi; exit $rc; }
+trap finish EXIT
+trap 'exit 143' TERM INT
+exec 9>/run/regnas-backup.lock; flock -n 9 || { echo "already running"; exit 1; }
+mountpoint -q "$DRIVE" || { echo "$DRIVE is not open"; exit 1; }
+install -d -m 750 -o root -g "$(id -gn admin)" "$DRIVE/Backups" "$DEST" || exit 1
+rm -f "$DEST"/regnas-*.tar.zst.partial
+LIST=(); cd /; for p in usr/local/sbin/regnas-* etc/regnas-control var/lib/regnas-control var/lib/regnas-home/saved.json opt/stacks var/lib/docker/volumes etc/docker etc/samba var/lib/samba/private etc/mdadm etc/fstab etc/ssh/sshd_config.d; do [ -e "/$p" ] && LIST+=("$p"); done
+need=$(du -sc -B1 "${LIST[@]}" 2>/dev/null | tail -1 | cut -f1); free=$(df -B1 --output=avail "$DRIVE" | tail -1)
+((free > need + 1000000000)) || { echo "Not enough room on Storage: $((need/1000000)) MB needed"; exit 1; }
+docker ps --format '{{.Label "com.docker.compose.project"}}' | sort -u > /var/lib/regnas-control/running.txt
+mapfile -t STOPPED < <(docker ps -q)
+((${#STOPPED[@]})) && { docker stop -t 30 "${STOPPED[@]}" >/dev/null || exit 1; }
+umask 027
+tar --numeric-owner --acls --xattrs --exclude=opt/stacks/files/data/tmp -I 'zstd -T0 -5' -cpf "$TMP" -C / "${LIST[@]}" || exit 1
+restart || exit 1
+zstd -tq "$TMP" && tar -I zstd -tf "$TMP" >/dev/null || { echo "archive check failed"; exit 1; }
+chown "root:$(id -gn admin)" "$TMP"; chmod 640 "$TMP"; mv "$TMP" "$OUT" || exit 1
+find "$DEST" -maxdepth 1 -type f -name 'regnas-*.tar.zst' -mtime +$KEEP_DAYS -delete
+echo "OK $OUT $(du -h "$OUT" | cut -f1)"

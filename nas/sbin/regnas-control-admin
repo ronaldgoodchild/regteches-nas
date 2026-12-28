@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""REGTeches - shared folders, security and remote access behind the server Control Panel (Ronald Goodchild)
+
+The panel runs in a closed-in service that can't change system files. It starts this program, which does one fixed thing
+per call:  regnas-control-admin COMMAND  with JSON on standard input, and JSON back. Everything is checked here again.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CONF, SSHD = Path(os.environ.get("SMB_CONF", "/etc/samba/smb.conf")), Path("/etc/ssh/sshd_config.d/10-regnas-control.conf")
+TEST = "SMB_CONF" in os.environ
+SRV = Path("/srv")
+OWN = {"Backups", "RAID-kept-files", "lost+found"}  # folders that belong to the backups
+OWNER = "admin"                                       # the one account that owns the files and signs in everywhere
+STARTER = Path("/var/lib/regnas-storage")             # Storage lives here, on the system drive, until a drive is set up for it
+HOME_NETS = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fe80::/10", "fc00::/7")  # home networks, never the internet
+RESERVED = {"global", "homes", "printers", "print$", "ipc$", "admin$"}
+
+
+class No(Exception):
+    pass
+
+
+def run(*cmd, text=None):
+    try:
+        return subprocess.run(cmd, input=text, capture_output=True, text=True, errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 99, "", str(e))
+
+
+def must(*cmd, **k):
+    r = run(*cmd, **k)
+    if r.returncode:
+        raise No((r.stderr or r.stdout).strip()[-250:] or cmd[0] + " failed")
+    return r.stdout
+
+
+def parsed(r, empty):
+    try:
+        return json.loads(r.stdout)
+    except ValueError:
+        return empty
+
+
+def mounted(p):
+    """True for a drive that is open, and for the starter Storage folder (a bind mount, which os.path.ismount misses)."""
+    return any(x.split()[4] == str(p) for x in Path("/proc/self/mountinfo").read_text().splitlines())
+
+
+def lan():
+    """The home network, such as 192.168.8.0/24."""
+    dev = re.search(r"dev (\S+)", must("ip", "-4", "route", "show", "default"))[1]
+    return next(x.split()[0] for x in must("ip", "-4", "route", "show", "dev", dev, "scope", "link").splitlines() if "/" in x.split()[0])
+
+
+def owner():
+    import pwd
+    return pwd.getpwnam(OWNER)
+
+
+# ---------- shared folders ----------
+def sections(text):
+    """smb.conf as [(name or None, text)], keeping every character."""
+    parts = re.split(r"(?m)^(?=[ \t]*\[[^\]\n]+\])", text)
+    return [((m := re.match(r"[ \t]*\[([^\]\n]+)\]", p)) and m[1].strip(), p) for p in parts]
+
+
+def option(body, key):
+    m = re.findall(rf"(?mi)^[ \t]*{key}[ \t]*=[ \t]*(.*?)[ \t]*$", body)
+    return m[-1] if m else ""
+
+
+def mine(name, body):
+    return bool(name) and name.lower() not in RESERVED and option(body, "path").startswith("/srv/")
+
+
+def save(parts):
+    old = CONF.read_text(encoding="utf-8")
+    new = "".join(p for _, p in parts)
+    tmp = CONF.with_name("smb.conf.new")
+    tmp.write_text(new, encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o644)
+        must("testparm", "-s", str(tmp))
+        CONF.with_name("smb.conf.before-panel").write_text(old, encoding="utf-8")
+        tmp.replace(CONF)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if not TEST:
+        r = run("smbcontrol", "all", "reload-config")
+        if r.returncode:
+            raise No("Saved, but the file sharing service did not take the change: " + r.stderr.strip()[-150:])
+
+
+def drives():
+    return sorted(p.name for p in SRV.iterdir() if p.is_dir() and mounted(p))
+
+
+def words(text):
+    return [w for w in re.split(r"[,\s]+", text) if w]
+
+
+def access(body):
+    """Who may open a shared folder: {name: "read" or "write"}."""
+    readers = words(option(body, "read list"))
+    return {u: "read" if u in readers else "write" for u in words(option(body, "valid users"))}
+
+
+def with_access(body, who):
+    """The owner stays last, where restore.sh replaces the name on another server."""
+    me = owner().pw_name
+    others = sorted(u for u in who if u != me)
+    body = re.sub(r"(?mi)^[ \t]*(valid users|read list|write list)[ \t]*=.*\n?", "", body)
+    head, rest = body.split("\n", 1)
+    readers = [u for u in others if who[u] == "read"]
+    return f"{head}\n   valid users = {' '.join(others + [me])}\n" + (f"   read list = {' '.join(readers)}\n" if readers else "") + rest
+
+
+def shares(_):
+    status = {} if TEST else parsed(run("smbstatus", "-j"), {})
+    people = {}
+    for t in (status.get("tcons") or {}).values():
+        people.setdefault(t.get("service"), set()).add(str(t.get("machine", "")).replace("::ffff:", ""))
+    out, used = [], set()
+    for name, body in sections(CONF.read_text(encoding="utf-8")):
+        if mine(name, body):
+            p = option(body, "path")
+            used.add(p)
+            ok = os.path.isdir(p)
+            top = SRV / Path(p).relative_to(SRV).parts[0]
+            out.append({"name": name, "path": p, "readonly": option(body, "read only").lower() in ("yes", "true", "1"), "drive": p == str(top), "there": ok and mounted(top),
+                        "free": shutil.disk_usage(p).free if ok else 0, "people": sorted(people.get(name, [])), "access": access(body)})
+    free = {}
+    for d in drives():
+        free[d] = sorted(x.name for x in (SRV / d).iterdir() if x.is_dir() and not x.is_symlink() and x.name not in OWN and not x.name.startswith(".") and str(x) not in used)
+    return {"shares": sorted(out, key=lambda s: (not s["drive"], s["name"].lower())), "folders": free, "user": owner().pw_name, "running": run("systemctl", "is-active", "smbd").stdout.strip() == "active"}
+
+
+def valid(text, what):
+    text = str(text or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.\-]{0,38}[A-Za-z0-9_\-]|[A-Za-z0-9]", text):
+        raise No(f"Use letters, numbers, spaces, - and _ for the {what}, 40 at most.")
+    return text
+
+
+def share_add(d):
+    name, folder, drive = valid(d.get("name"), "name"), valid(d.get("folder"), "folder"), d.get("drive")
+    parts = sections(CONF.read_text(encoding="utf-8"))
+    if drive not in drives():
+        raise No("That drive is not connected.")
+    if name.lower() in RESERVED or name.lower() in [str(n).lower() for n, _ in parts if n]:
+        raise No("There already is a shared folder with that name.")
+    path = SRV / drive / folder
+    if folder.lower() in {x.lower() for x in OWN}:
+        raise No("That folder belongs to the backups, so it is not shared separately.")
+    if path.is_symlink() or path.exists() and not path.is_dir():
+        raise No("That name is already used by something that is not a folder.")
+    if any(option(b, "path") == str(path) for n, b in parts if mine(n, b)):
+        raise No("That folder is already shared.")
+    u = owner()
+    made = not path.exists()
+    if made:
+        path.mkdir()
+        try:
+            os.chown(path, u.pw_uid, u.pw_gid)
+            path.chmod(0o775)
+        except PermissionError:
+            pass  # USB drives in a Windows format have no owners
+    body = (f"[{name}]\n   comment = Made in the Control Panel\n   path = {path}\n   valid users = {u.pw_name}\n   force user = {u.pw_name}\n   read only = {'yes' if d.get('readonly') else 'no'}\n"
+            "   create mask = 0660\n   directory mask = 0770\n   veto files = /lost+found/\n")
+    n, last = parts[-1]
+    parts[-1] = (n, last.rstrip("\n") + "\n\n")
+    try:
+        save(parts + [(name, body)])
+    except No:
+        if made:
+            path.rmdir()
+        raise
+    return {"text": f"{name} is shared"}
+
+
+def share_change(d, change):
+    parts, hit = sections(CONF.read_text(encoding="utf-8")), False
+    out = []
+    for n, b in parts:
+        if n == d.get("name") and mine(n, b):
+            hit, b = True, change(b)
+        if b is not None:
+            out.append((n, b))
+    if not hit:
+        raise No("That shared folder was not found.")
+    save(out)
+
+
+def share_readonly(d):
+    v = "yes" if d.get("readonly") else "no"
+
+    def change(b):
+        b = re.sub(r"(?mi)^[ \t]*(read only|writeable|writable|write ok)[ \t]*=.*\n?", "", b)
+        head, rest = b.split("\n", 1)
+        return f"{head}\n   read only = {v}\n{rest}"
+    share_change(d, change)
+    return {"text": f"{d['name']} can {'only be read' if v == 'yes' else 'be changed'} now"}
+
+
+def share_remove(d):
+    share_change(d, lambda b: None)
+    if not TEST:
+        run("smbcontrol", "smbd", "close-share", d["name"])
+    return {"text": f"{d['name']} is no longer shared. The files are still on the drive."}
+
+
+def share_password(d):
+    p = d.get("password")
+    if not isinstance(p, str) or not 8 <= len(p) <= 100 or any(ord(c) < 32 for c in p):
+        raise No("Use a password of 8 to 100 characters.")
+    must("smbpasswd", *(["-c", str(CONF)] if TEST else []), "-s", "-a", owner().pw_name, text=f"{p}\n{p}\n")
+    return {"text": "The shared folder password is changed"}
+
+
+def smb(d):
+    if d.get("on"):
+        must("systemctl", "enable", "--now", "smbd")
+    else:
+        must("systemctl", "disable", "--now", "smbd")
+    return {"text": "File sharing is on" if d.get("on") else "File sharing is off"}
+
+
+# ---------- people who may open shared folders ----------
+GROUP = "regnas-share"  # only accounts in this group can be changed here
+
+
+def people():
+    import grp
+    import pwd
+    try:
+        gid = grp.getgrnam(GROUP).gr_gid
+    except KeyError:
+        return []
+    return sorted(u.pw_name for u in pwd.getpwall() if u.pw_gid == gid)
+
+
+def users(_):
+    s = shares({})["shares"]
+    me = owner()
+    return {"owner": me.pw_name, "full": me.pw_gecos.split(",")[0], "users": [{"name": u, "access": {x["name"]: x["access"].get(u, "none") for x in s}} for u in people()], "shares": [{"name": x["name"], "readonly": x["readonly"]} for x in s]}
+
+
+def person(d):
+    if d.get("name") not in people():
+        raise No("That user was not found.")
+    return d["name"]
+
+
+def smb_password(name, p):
+    if not isinstance(p, str) or not 8 <= len(p) <= 100 or any(ord(c) < 32 for c in p):
+        raise No("Use a password of 8 to 100 characters.")
+    must("smbpasswd", *(["-c", str(CONF)] if TEST else []), "-s", "-a", name, text=f"{p}\n{p}\n")
+
+
+def user_add(d):
+    import pwd
+    name = str(d.get("name") or "").strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{1,30}", name):
+        raise No("Use 2 to 31 letters, numbers, - or _ for the name, starting with a letter.")
+    if name in [u.pw_name for u in pwd.getpwall()] or run("getent", "group", name).returncode == 0:
+        raise No("That name is already in use on the server.")
+    must("groupadd", "-f", GROUP)
+    # an account for shared folders only: no home folder, and it can't sign in to the server
+    must("useradd", "-M", "-N", "-g", GROUP, "-d", "/nonexistent", "-s", "/usr/sbin/nologin", "-c", "Shared folders only", name)
+    try:
+        smb_password(name, d.get("password"))
+    except No:
+        run("userdel", name)
+        raise
+    return {"text": f"{name} is added. Now choose which folders they can open."}
+
+
+def user_password(d):
+    smb_password(person(d), d.get("password"))
+    return {"text": f"The password of {d['name']} is changed"}
+
+
+def grant(name, want):
+    """want: {shared folder: "none", "read" or "write"}"""
+    parts, out, closed = sections(CONF.read_text(encoding="utf-8")), [], []
+    for n, b in parts:
+        if mine(n, b) and n in want and access(b).get(name, "none") != want[n]:
+            who = {**access(b), name: want[n]}
+            b = with_access(b, {u: w for u, w in who.items() if w != "none"})
+            closed.append(n)
+        out.append((n, b))
+    if closed:
+        save(out)
+        if not TEST:
+            for n in closed:  # PCs connect again by themselves, with the new rights
+                run("smbcontrol", "smbd", "close-share", n)
+
+
+def user_access(d):
+    name, want = person(d), d.get("access")
+    if not isinstance(want, dict) or any(v not in ("none", "read", "write") for v in want.values()):
+        raise No("Those choices are not valid.")
+    grant(name, want)
+    return {"text": f"Saved for {name}"}
+
+
+def user_remove(d):
+    name = person(d)
+    grant(name, {x["name"]: "none" for x in shares({})["shares"]})
+    run("smbpasswd", *(["-c", str(CONF)] if TEST else []), "-x", name)
+    must("userdel", name)
+    return {"text": f"{name} is removed. Their files are still on the drives."}
+
+
+# ---------- security ----------
+def rules():
+    t = run("ufw", "status").stdout
+    out = []
+    for x in t.splitlines():
+        m = re.match(r"(\d+)(?:/tcp)?(?: \(v6\))?\s+(ALLOW|LIMIT)\s+(?:IN\s+)?(\S+)", x)
+        if m:
+            out.append((int(m[1]), m[3]))
+    return "Status: active" in t, out
+
+
+def ports():
+    names = {22: "SSH", 139: "Shared folders, old way", 445: "Shared folders", 9090: "Settings (Cockpit)", 9444: "Control Panel"}
+    for x in run("docker", "ps", "--format", "{{.Names}}\t{{.Ports}}").stdout.splitlines():
+        n, p = x.split("\t")
+        for port in re.findall(r":(\d+)->", p):
+            names.setdefault(int(port), ("docker", n))
+    active, rs = rules()
+    seen = {}
+    for x in run("ss", "-Htln").stdout.splitlines():
+        a, port = x.split()[3].rsplit(":", 1)
+        if a.startswith("127.") or a == "[::1]" or "%" in a:
+            continue
+        port = int(port)
+        n = names.get(port, "Unknown")
+        docker = isinstance(n, tuple)
+        who = {w for p, w in rs if p == port}
+        seen[port] = {"port": port, "name": n[1] if docker else n, "app": docker, "who": "any" if docker or not active or "Anywhere" in who else "home" if who else "blocked"}
+    return sorted(seen.values(), key=lambda p: p["port"])
+
+
+def keys():
+    import pwd
+    out = []
+    for u, h in [("root", "/root")] + [(p.pw_name, p.pw_dir) for p in pwd.getpwall() if 1000 <= p.pw_uid < 60000 and os.path.isdir(p.pw_dir)]:
+        for x in run("ssh-keygen", "-lf", h + "/.ssh/authorized_keys").stdout.splitlines():
+            f = x.split()
+            out.append({"user": u, "name": " ".join(f[2:-1]) or "no name", "print": f[1]})
+    return out
+
+
+def security(_):
+    ssh = dict(x.split(" ", 1) for x in run("sshd", "-T").stdout.splitlines() if " " in x)
+    active, rs = rules()
+    ks = keys()
+    log, bad, last = {}, 0, 0
+    for x in run("journalctl", "-u", "ssh", "--since", "-7d", "-o", "json", "--output-fields=MESSAGE", "--no-pager", "-g", "^(Accepted|Failed password|Invalid user) ").stdout.splitlines():
+        e = json.loads(x)
+        m, at = str(e.get("MESSAGE")), int(e["__REALTIME_TIMESTAMP"]) // 1000000
+        g = re.match(r"Accepted (\S+) for (\S+) from (\S+) port \d+ ssh2(?:: \S+ (\S+))?", m)
+        if g:
+            k = (g[3], g[4] or g[1])
+            log[k] = {"at": at, "from": g[3], "how": next((q["name"] for q in ks if q["print"] == g[4]), g[1]), "n": log.get(k, {"n": 0})["n"] + 1}
+        else:
+            bad, last = bad + 1, at
+    panel = []
+    for x in run("journalctl", "-u", "regnas-control", "--since", "-7d", "-o", "json", "--output-fields=MESSAGE", "--no-pager", "-g", "(signed in|wrong password)$").stdout.splitlines():
+        e = json.loads(x)
+        panel.append({"at": int(e["__REALTIME_TIMESTAMP"]) // 1000000, "text": str(e.get("MESSAGE"))})
+    auto = run("apt-config", "dump", "APT::Periodic::Unattended-Upgrade").stdout
+    return {"firewall": active, "network": lan(), "ssh_password": ssh.get("passwordauthentication") == "yes", "ssh_root": ssh.get("permitrootlogin", "?"), "ssh_home": active and not any(p == 22 and w == "Anywhere" for p, w in rs),
+            "auto": '"0"' not in auto and '"' in auto, "keys": ks, "signins": sorted(log.values(), key=lambda s: -s["at"])[:12], "failed": bad, "failed_last": last, "panel": panel[::-1][:12], "ports": ports()}
+
+
+def ssh_password(d):
+    on = bool(d.get("on"))
+    if not on and not any(k["user"] != "root" for k in keys()):
+        raise No("No key is set up yet, so nobody could use SSH any more.")
+    old = SSHD.read_text() if SSHD.exists() else None
+    SSHD.write_text(f"# set in the server Control Panel\nPasswordAuthentication {'yes' if on else 'no'}\n")
+    try:
+        must("sshd", "-t")
+        if f"passwordauthentication {'yes' if on else 'no'}" not in must("sshd", "-T").splitlines():
+            raise No("Another setting on the server overrides this one.")
+        must("systemctl", "reload-or-restart", "ssh")
+    except No:
+        SSHD.unlink() if old is None else SSHD.write_text(old)
+        run("systemctl", "reload-or-restart", "ssh")
+        raise
+    return {"text": "SSH takes passwords and keys" if on else "SSH only takes keys now"}
+
+
+def home_rule(word, port, name=""):
+    """The same rule for every home network. Without IPv6 the firewall refuses the last two, which is fine."""
+    for net in HOME_NETS:
+        r = run("ufw", *(["--force", "delete"] if word == "delete" else []), "allow", "from", net, "to", "any", "port", port, "proto", "tcp", *(["comment", name] if name else []))
+        if r.returncode and word != "delete" and ":" not in net:
+            raise No(r.stderr.strip()[-200:] or "The firewall did not take the change.")
+
+
+def ssh_home(d):
+    if not rules()[0]:
+        raise No("Turn the firewall on first.")
+    if d.get("on"):
+        home_rule("add", "22", "SSH home")  # the new rules first
+        must("ufw", "--force", "delete", "allow", "22/tcp")
+    else:
+        must("ufw", "allow", "22/tcp", "comment", "SSH")
+        home_rule("delete", "22")
+    return {"text": "SSH is open to your home network and Tailscale only" if d.get("on") else "SSH is open to every network that reaches the server"}
+
+
+def firewall_on(_):
+    if not any(p == 22 for p, _ in rules()[1]):
+        must("ufw", "allow", "22/tcp", "comment", "SSH")  # never lock the owner out
+    home_rule("add", "9444", "Control Panel")
+    must("ufw", "--force", "enable")
+    run("systemctl", "enable", "--now", "ufw")
+    return {"text": "The firewall is on"}
+
+
+# ---------- remote access ----------
+def stamp(t):
+    m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)", t or "")
+    if not m or m[1].startswith("0001"):
+        return 0
+    import calendar
+    return calendar.timegm(time.strptime(m[1], "%Y-%m-%dT%H:%M:%S"))
+
+
+def remote(_):
+    d = parsed(run("tailscale", "status", "--json"), {})
+    s = d.get("Self") or {}
+    serve = parsed(run("tailscale", "serve", "status", "--json"), {}) or {}
+    return {"installed": shutil.which("tailscale") is not None, "on": d.get("BackendState") == "Running", "state": d.get("BackendState", "Not running"), "name": str(s.get("DNSName", "")).rstrip("."), "ip": next(iter(s.get("TailscaleIPs") or []), ""), "expires": stamp(s.get("KeyExpiry")),
+            "public": any((serve.get("AllowFunnel") or {}).values()), "network": lan(), "ports": ports(),
+            "devices": sorted(({"name": str(p.get("DNSName", "")).split(".")[0] or p.get("HostName"), "os": p.get("OS", ""), "online": bool(p.get("Online")), "seen": stamp(p.get("LastSeen")), "ip": next(iter(p.get("TailscaleIPs") or []), "")} for p in (d.get("Peer") or {}).values()), key=lambda p: (not p["online"], p["name"]))}
+
+
+def tailscale(d):
+    """Changes only the on/off setting. "tailscale up" would want every other setting repeated."""
+    import http.client
+    import socket
+    on = bool(d.get("on"))
+    c = http.client.HTTPConnection("local-tailscaled.sock", timeout=20)
+    c.sock = socket.socket(socket.AF_UNIX)
+    c.sock.settimeout(20)
+    try:
+        c.sock.connect("/run/tailscale/tailscaled.sock")
+        c.request("PATCH", "/localapi/v0/prefs", json.dumps({"WantRunning": on, "WantRunningSet": True}))
+        if c.getresponse().status != 200:
+            raise No("Tailscale did not take the change.")
+    except OSError as e:
+        raise No(f"Tailscale is not answering: {e}")
+    finally:
+        c.close()
+    for _ in range(40):
+        state = remote({})
+        if state["on"] == on:
+            return {"text": "Tailscale is on" if on else "Tailscale is off"}
+        time.sleep(.5)
+    raise No("Tailscale asks for a new sign-in. Type in the Terminal: sudo tailscale login" if state["state"] == "NeedsLogin" else f"Tailscale is still {state['state']}.")
+
+
+def cat(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+# ---------- network, information, time ----------
+def network(_):
+    route = re.search(r"via (\S+) dev (\S+)(?: proto (\S+))?", run("ip", "-4", "route", "show", "default").stdout)
+    main = route[2] if route else ""
+    cards = []
+    for i in parsed(run("ip", "-j", "addr"), []):
+        n = i["ifname"]
+        if not os.path.exists(f"/sys/class/net/{n}/device") and n != "tailscale0":
+            continue  # Docker's own inside networks
+        a = [x["local"] for x in i.get("addr_info", []) if x["family"] == "inet"]
+        speed = cat(f"/sys/class/net/{n}/speed")
+        cards.append({"name": n, "main": n == main, "up": bool(a) and ("LOWER_UP" in i["flags"]), "ip": ", ".join(a), "mac": "" if n == "tailscale0" else i.get("address", ""), "speed": int(speed) if speed.isdecimal() else 0,
+                      "rx": int(cat(f"/sys/class/net/{n}/statistics/rx_bytes") or 0), "tx": int(cat(f"/sys/class/net/{n}/statistics/tx_bytes") or 0), "errors": int(cat(f"/sys/class/net/{n}/statistics/rx_errors") or 0) + int(cat(f"/sys/class/net/{n}/statistics/tx_errors") or 0)})
+    dns = [w for x in run("resolvectl", "dns", main).stdout.splitlines() for w in x.split("):")[-1].split()] if main else []
+    dns = dns or re.findall(r"(?m)^nameserver\s+(\S+)", cat("/etc/resolv.conf"))
+    auto = bool(route) and (route[3] == "dhcp" or any(a.get("dynamic") and a["family"] == "inet" for i in parsed(run("ip", "-j", "addr"), []) if i["ifname"] == main for a in i.get("addr_info", [])))
+    return {"host": os.uname().nodename, "router": route[1] if route else "", "auto": auto, "dns": dns, "cards": sorted(cards, key=lambda c: (not c["main"], not c["up"], c["name"]))}
+
+
+def net_test(_):
+    def ping(to):
+        m = re.search(r"= [\d.]+/([\d.]+)/", run("ping", "-n", "-q", "-c", "3", "-i", "0.3", "-W", "2", to).stdout)
+        return f"{float(m[1]):.0f} ms" if m and float(m[1]) >= 1 else "under 1 ms" if m else "NO ANSWER"
+    route = re.search(r"via (\S+)", run("ip", "-4", "route", "show", "default").stdout)
+    names = run("getent", "ahostsv4", "deb.debian.org").returncode == 0
+    r = [("Router", ping(route[1]) if route else "NOT FOUND"), ("Internet", ping("1.1.1.1")), ("Web addresses", "OK" if names else "NOT WORKING")]
+    if any(v.isupper() and v != "OK" for _, v in r):
+        raise No(" · ".join(f"{k}: {v.lower()}" for k, v in r))
+    return {"text": " · ".join(f"{k}: {v}" for k, v in r)}
+
+
+def center(_):
+    dmi = {k: cat("/sys/class/dmi/id/" + k) for k in ("sys_vendor", "product_name", "product_serial", "bios_version", "bios_date")}
+    cpu = re.search(r"model name\s*: (.*)", cat("/proc/cpuinfo"))
+    mem = re.search(r"MemTotal:\s*(\d+)", cat("/proc/meminfo"))
+    rel = re.search(r'PRETTY_NAME="(.*)"', cat("/etc/os-release"))
+    disks = [{"name": x["path"], "model": (x.get("model") or "").strip(), "size": x["size"], "ssd": not x["rota"], "usb": x.get("tran") == "usb"} for x in parsed(run("lsblk", "-J", "-b", "-d", "-e7,11,1", "-o", "PATH,MODEL,SIZE,ROTA,TRAN"), {}).get("blockdevices", [])]
+
+    def first(*cmd):
+        return (run(*cmd).stdout.splitlines() or [""])[0]
+    return {"host": os.uname().nodename, "model": f"{dmi['sys_vendor']} {dmi['product_name']}".strip(), "serial": dmi["product_serial"], "bios": f"{dmi['bios_version']} ({dmi['bios_date']})", "cpu": cpu[1] if cpu else "", "threads": os.cpu_count(), "memory": int(mem[1]) * 1024 if mem else 0,
+            "graphics": [x.split(": ", 1)[1] for x in run("lspci").stdout.splitlines() if "VGA" in x], "os": rel[1] if rel else "", "kernel": os.uname().release, "disks": disks,
+            "versions": {"Docker": first("docker", "version", "-f", "{{.Server.Version}}"), "Tailscale": first("tailscale", "version"), "File sharing (Samba)": first("smbd", "--version").removeprefix("Version ")}}
+
+
+def region(_):
+    t = dict(x.split("=", 1) for x in run("timedatectl", "show").stdout.splitlines() if "=" in x)
+    return {"zone": t.get("Timezone", ""), "ntp": t.get("NTP") == "yes", "synced": t.get("NTPSynchronized") == "yes", "now": time.strftime("%A, %B %d, %Y, %I:%M %p"), "zones": run("timedatectl", "list-timezones").stdout.split()}
+
+
+def timezone(d):
+    if d.get("zone") not in region({})["zones"]:
+        raise No("That time zone does not exist.")
+    must("timedatectl", "set-timezone", d["zone"])
+    return {"text": "The time zone is " + d["zone"].replace("_", " ")}
+
+
+def ntp(d):
+    must("timedatectl", "set-ntp", "true" if d.get("on") else "false")
+    return {"text": "The clock sets itself" if d.get("on") else "The clock no longer sets itself"}
+
+
+# ---------- USB drives ----------
+USB = os.environ.get("USB_TYPE", "usb")  # tests use a loop device
+
+
+def volumes():
+    def walk(d, disk):
+        if d.get("fstype") and d["fstype"] not in ("swap", "LVM2_member", "crypto_LUKS", "linux_raid_member"):
+            yield {"path": d["path"], "disk": disk, "label": d.get("label") or "", "fs": d["fstype"], "size": d["size"], "at": d.get("mountpoint") or ""}
+        for c in d.get("children") or []:
+            yield from walk(c, disk)
+    out = []
+    for d in parsed(run("lsblk", "-J", "-b", "-o", "PATH,TRAN,TYPE,FSTYPE,LABEL,SIZE,VENDOR,MODEL,MOUNTPOINT"), {}).get("blockdevices", []):
+        if USB in (d.get("tran"), d.get("type")):
+            out += walk(d, " ".join(filter(None, [(d.get("vendor") or "").strip(), (d.get("model") or "").strip()])) or "USB drive")
+    return out
+
+
+def devices(_):
+    v = volumes()
+    for x in v:
+        if x["at"]:
+            x["free"] = shutil.disk_usage(x["at"]).free
+    plugged = [m[1] for x in run("lsusb").stdout.splitlines() if (m := re.search(r"ID \S+ (.+)", x)) and not re.search(r"root hub|Rate Matching Hub", m[1])]
+    return {"drives": v, "other": plugged}
+
+
+def usb_open(d):
+    v = next((x for x in volumes() if x["path"] == d.get("path")), None)
+    if not v:
+        raise No("That drive is no longer plugged in.")
+    if v["at"]:
+        raise No("It is already open.")
+    at = SRV / ("USB-" + (re.sub(r"[^A-Za-z0-9_-]+", "-", v["label"]).strip("-")[:30] or Path(v["path"]).name))
+    if at.exists() and (mounted(at) or any(at.iterdir())):
+        raise No(f"{at} is already in use.")
+    u = owner()
+    opts = "nosuid,nodev,noexec" + (f",uid={u.pw_uid},gid={u.pw_gid},umask=007" if v["fs"] in ("vfat", "exfat", "ntfs", "ntfs3") else "")
+    at.mkdir(exist_ok=True)
+    try:
+        must("mount", *(["-t", "ntfs3"] if v["fs"] == "ntfs" else []), "-o", opts, v["path"], str(at))
+    except No:
+        at.rmdir()
+        raise
+    return {"text": f"Open as {at}"}
+
+
+def usb_eject(d):
+    v = next((x for x in volumes() if x["path"] == d.get("path")), None)
+    if not v or not v["at"].startswith("/srv/USB-"):
+        raise No("That drive is not open.")
+    if any(option(b, "path") == v["at"] or option(b, "path").startswith(v["at"] + "/") for n, b in sections(CONF.read_text(encoding="utf-8")) if mine(n, b)):
+        raise No("A folder on this drive is shared. Stop sharing it first, under Shared Folder.")
+    run("sync")
+    r = run("umount", v["at"])
+    if r.returncode:
+        raise No("Something is still using this drive. Close it and try again.")
+    Path(v["at"]).rmdir()
+    return {"text": "You can unplug it now"}
+
+
+# ---------- secure addresses ----------
+TRUSTED = Path("/var/lib/regnas-home/trusted-host.json")  # read by the home screen
+OWN_HTTPS = {9443, 9444}  # Portainer and this panel use the certificate themselves
+
+
+def page(port, scheme="http"):
+    """The answer of a web page on this server: (status, headers), or (0, "") without one."""
+    r = run("curl", "-sk", "-m", "6", "-D", "-", "-o", "/dev/null", f"{scheme}://127.0.0.1:{port}/")
+    m = re.match(r"HTTP/\S+ (\d+)", r.stdout)
+    return (int(m[1]), r.stdout.lower()) if m and not r.returncode else (0, "")
+
+
+def addresses(_):
+    """An https address for the home screen and every app with a web page, for the owner's Tailscale devices only (never
+    "funnel", which is the whole internet). Some apps, like Thunderbird, only work on a trusted https page. An app keeps
+    its address while it is stopped and loses it when it is removed."""
+    name = (parsed(run("tailscale", "status", "--json"), {}).get("CertDomains") or [""])[0]
+    if not name:
+        return {"text": "", "waiting": False}
+    r = run("tailscale", "serve", "status", "--json")
+    if r.returncode:
+        raise No("Tailscale gave no answer.")
+    live = {}  # https port: port of the app
+    for host, w in ((parsed(r, {}) or {}).get("Web") or {}).items():
+        m = re.fullmatch(r"http://127\.0\.0\.1:(\d+)", w.get("Handlers", {}).get("/", {}).get("Proxy", ""))
+        if host.startswith(name + ":"):
+            live[int(host.rsplit(":", 1)[1])] = int(m[1]) if m else 0
+    ids = run("docker", "ps", "-aq")
+    shown = run("docker", "inspect", "-f", "{{json .HostConfig.PortBindings}}", *ids.stdout.split()) if ids.stdout.split() else ids
+    if ids.returncode or shown.returncode:
+        raise No("Docker gave no answer.")  # never take addresses away on a guess
+    apps = {80} | {int(b["HostPort"]) for x in shown.stdout.splitlines() for k, v in (json.loads(x) or {}).items() if k.endswith("/tcp") for b in v or [] if b.get("HostPort")}
+    config = parsed(subprocess.CompletedProcess("", 0, cat(Path("/opt/stacks/home/apps.json")), ""), {})
+    fixed = {80: 443, **{int(k): v for k, v in config.get("secure_ports", {}).items()}}
+    before = parsed(subprocess.CompletedProcess("", 0, cat(TRUSTED), ""), {})
+    mine = {int(v): int(k) for k, v in before.get("ports", {}).items()}
+    for secure, port in mine.items():
+        if port not in apps and live.get(secure) == port:
+            must("tailscale", "serve", f"--https={secure}", "off")
+            live.pop(secure)
+    ready, new, waiting = {}, [], False
+    for port in sorted(apps - OWN_HTTPS):
+        secure = next((s for s, p in live.items() if p == port), None)
+        if secure is None:
+            code, head = page(port)
+            if not code or code == 400 or code in (502, 503, 504):
+                waiting |= not page(port, "https")[0]  # its own https, or still starting
+                continue
+            if "strict-transport-security" in head:
+                # browsers would then refuse every plain http app on this name, for as long as a year
+                print(f"port {port} asks for https on the whole name, so it gets no secure address", file=sys.stderr)
+                continue
+            free = [s for s in ([fixed[port]] if port in fixed else [port + 20000, port - 20000, port + 10000]) if 1024 < s < 65536 or s == 443]
+            secure = next((s for s in free if s not in live and s not in apps), None)
+            if secure is None:
+                continue
+            must("tailscale", "serve", "--bg", f"--https={secure}", f"http://127.0.0.1:{port}")
+            live[secure] = port
+            new.append(str(port))
+        if port != 80:
+            ready[str(port)] = secure
+    now = {"name": name, "ports": ready}
+    if before != now:
+        tmp = TRUSTED.with_name(TRUSTED.name + ".new")
+        tmp.write_text(json.dumps(now))
+        tmp.chmod(0o644)
+        tmp.replace(TRUSTED)
+    return {"text": "Secure address for port " + ", ".join(new) if new else "", "waiting": waiting}
+
+
+# ---------- the trusted certificate for the other apps ----------
+def certificate(_):
+    """Gives Settings (Cockpit) and Portainer the certificate that regnas-control got from Tailscale. Changes nothing
+    when they already have it, because each of them has to restart to notice a new one."""
+    name = (parsed(run("tailscale", "status", "--json"), {}).get("CertDomains") or [""])[0]
+    crt, key = Path(f"/etc/regnas-control/{name}.crt"), Path(f"/etc/regnas-control/{name}.key")
+    if not name or not crt.exists() or not key.exists():
+        raise No("There is no certificate from Tailscale yet.")
+
+    def put(folder, c, k):
+        if (folder / c).exists() and (folder / k).exists() and (folder / c).read_bytes() == crt.read_bytes() and (folder / k).read_bytes() == key.read_bytes():
+            return False
+        for src, dst in ((key, folder / k), (crt, folder / c)):
+            tmp = dst.with_name(dst.name + ".new")
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                f.write(src.read_bytes())
+            tmp.replace(dst)
+        return True
+    done, folder = [], Path("/etc/cockpit/ws-certs.d")
+    if folder.is_dir() and put(folder, "90-tailscale.cert", "90-tailscale.key"):  # Cockpit takes the last name in the list
+        run("systemctl", "try-restart", "cockpit")
+        done.append("Settings")
+    folder = Path("/var/lib/docker/volumes/portainer_data/_data/certs")
+    if folder.is_dir():
+        for f in ("cert.pem", "key.pem"):  # keep Portainer's own, once
+            if not (folder / (f + ".own")).exists() and (folder / f).exists():
+                shutil.copy2(folder / f, folder / (f + ".own"))
+        if put(folder, "cert.pem", "key.pem"):
+            if run("docker", "inspect", "-f", "{{.State.Running}}", "portainer").stdout.strip() == "true":
+                must("docker", "restart", "portainer")
+            done.append("Portainer")
+    addresses(_)
+    return {"text": "New certificate for " + " and ".join(done) if done else "", "name": name}
+
+
+def password_all(d):
+    """The new password for the panel, the shared folders, the web apps and the server itself, in one go."""
+    try:
+        r = subprocess.run(["/usr/local/sbin/regnas-password", "--json"], input=json.dumps({"new": d.get("new"), "old": d.get("old")}), capture_output=True, text=True, timeout=110)
+        return json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise No("The password could not be changed. See the regnas-control log.")
+
+
+COMMANDS = {"password-all": password_all, "addresses": addresses, "certificate": certificate, "smb": smb, "users": users, "user-add": user_add, "user-password": user_password, "user-access": user_access, "user-remove": user_remove, "network": network, "net-test": net_test, "center": center, "region": region,
+            "timezone": timezone, "ntp": ntp, "devices": devices, "usb-open": usb_open, "usb-eject": usb_eject,
+            "shares": shares, "share-add": share_add, "share-readonly": share_readonly, "share-remove": share_remove, "share-password": share_password, "security": security, "ssh-password": ssh_password, "ssh-home": ssh_home,
+            "firewall-on": firewall_on, "remote": remote, "tailscale": tailscale}
+
+if __name__ == "__main__":
+    try:
+        work = COMMANDS[sys.argv[1]]
+        print(json.dumps({"ok": True, **work(json.loads(sys.stdin.read() or "{}"))}))
+    except No as e:
+        print(json.dumps({"ok": False, "text": str(e)}))
+    except (KeyError, IndexError):
+        print("commands: " + ", ".join(COMMANDS))
+        sys.exit(2)

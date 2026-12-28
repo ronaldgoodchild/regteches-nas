@@ -1,0 +1,20 @@
+#!/bin/bash
+# REGTeches - writes the list of running containers for the regnas home screen (Ronald Goodchild)
+# The home screen only reads this file, so it never needs access to Docker itself.
+OUT=/var/lib/regnas-home/containers.json
+last=
+while true; do
+  now=$(docker ps --no-trunc --format '{{json .}}' | python3 -c '
+import json, re, sys
+out = []
+for line in sys.stdin:
+    c = json.loads(line)
+    ports = sorted({(int(a), int(b)) for a, b in re.findall(r":(\d+)->(\d+)/tcp", c["Ports"])})
+    project = re.search(r"(?:^|,)com\.docker\.compose\.project=([^,]*)", c.get("Labels", ""))
+    out.append({"name": c["Names"], "image": c["Image"], "ports": ports, "project": project[1] if project else ""})
+print(json.dumps(sorted(out, key=lambda c: c["name"])))') || now=
+  if [ -n "$now" ] && [ "$now" != "$last" ]; then
+    echo "$now" > "$OUT.tmp" && chmod 644 "$OUT.tmp" && mv "$OUT.tmp" "$OUT" && last=$now
+  fi
+  sleep 5
+done

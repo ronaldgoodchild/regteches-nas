@@ -1,0 +1,24 @@
+# REGTeches NAS - alerts for your phone (Ronald Goodchild)
+name: ntfy
+services:
+  ntfy:
+    image: binwiederhier/ntfy:latest
+    container_name: ntfy
+    labels:
+      wud.watch.digest: "true"
+    command: serve
+    restart: always
+    env_file: .env   # NTFY_BASE_URL, the address of this server; regnas-address keeps it right
+    environment:
+      TZ: __TZ__
+      NTFY_CACHE_FILE: /var/lib/ntfy/cache.db
+      NTFY_CACHE_DURATION: 72h
+      # needed for prompt alerts on iPhone; only a message id and a hashed topic leave the house
+      NTFY_UPSTREAM_BASE_URL: https://ntfy.sh
+    ports:
+      - "8090:80"
+    volumes:
+      - ntfy_data:/var/lib/ntfy
+volumes:
+  ntfy_data:
+    name: ntfy_data
