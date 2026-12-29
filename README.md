@@ -14,6 +14,10 @@ Turns a fresh Ubuntu or Debian server into a NAS you run from your browser. By *
 - 🛍️ **App Store** with more than 600 apps. Nothing extra is installed until you pick it
 - 🔔 **Alerts on your phone**, 🐳 **Portainer**, and a check for app updates
 
+![Control Panel](docs/control-panel.jpg)
+
+![File Manager](docs/file-manager.jpg)
+
 ## What you need
 
 - A **fresh** server (or virtual machine) with **Ubuntu 24.04 or newer**, or **Debian 12 or newer**, with an Intel or AMD processor
