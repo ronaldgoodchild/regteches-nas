@@ -103,7 +103,7 @@ function draw(p,top){const first=!p.el;if(first){p.el=el('section','pane'+(p.i==
  else for(const x of sorted(p))list.append(row(p,x));
  if(p.more&&!p.busy)list.append(el('p','empty',p.mode==='search'?'There may be more. Type more of the name.':'Only the first 5,000 are shown. Use Search for the rest.'));
  p.foot=el('div','foot');p.el.replaceChildren(head,...(p.why?[el('p','note',`🔒 ${p.why}. You can copy from here, but not change it.`)]:[]),cols,list,p.foot);foot(p);list.scrollTop=pos;if(typing)p.find.focus();tabs();if(!first)foot(other(p))}
-function row(p,x){const k=key(p,x),r=el('div','item'+(p.sel.has(k)?' sel':'')),c=el('input');c.type='checkbox';c.checked=p.sel.has(k);c.setAttribute('aria-label','Pick '+x.n);c.hidden=p.mode==='search';
+function row(p,x){const k=key(p,x),r=el('div','item'+(p.sel.has(k)?' sel':'')),c=el('input');c.type='checkbox';c.checked=p.sel.has(k);c.setAttribute('aria-label','Pick '+x.n);if(p.mode==='search'){c.style.visibility='hidden';c.disabled=true}
  const pick=on=>{on?p.sel.add(k):p.sel.delete(k);p.info='';c.checked=on;r.classList.toggle('sel',on);const a=p.el.querySelector('.cols input');a.checked=p.sel.size===p.items.length;a.indeterminate=p.sel.size>0&&!a.checked;foot(p)};
  c.onchange=()=>pick(c.checked);
  const goes=p.mode==='search'||(p.mode==='files'&&x.d),text=el('span','',el('b','',x.n));const under=p.mode!=='files'?(x.in?'in '+x.in:'in the top folder'):x.k;if(under)text.append(el('small','',under));
