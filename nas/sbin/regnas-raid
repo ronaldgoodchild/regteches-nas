@@ -253,6 +253,39 @@ def arrays():
     return out
 
 
+def old_volumes(d):
+    """Volume groups (LVM) that another computer left on this drive and that nothing here uses: {id: name}.
+    None when the drive has to stay locked: something is mounted or open, or the group is spread over more drives."""
+    every = [d, *below(d)]
+    if mounts(d) or [x for x in every if x["type"] not in ("disk", "part", "lvm") or x.get("fstype") in ("crypto_LUKS", "zfs_member")]:
+        return None
+    mine = {x["path"] for x in every if x.get("fstype") == "LVM2_member"}
+    if not mine or not shutil.which("pvs"):  # a system without these tools can't be using it
+        return {} if mine and not [x for x in every if x["type"] == "lvm"] else None
+    # by id, because an old Ubuntu drive often has the same group name as the system: ubuntu-vg
+    pv = run("pvs", "--noheadings", "--separator", "|", "-o", "pv_name,vg_uuid,vg_name")
+    lv = run("lvs", "--noheadings", "--separator", "|", "-o", "vg_uuid,lv_attr")
+    if pv.returncode or lv.returncode:
+        return None
+    rows = [[c.strip() for c in x.split("|")] for x in pv.stdout.splitlines() if "|" in x]
+    groups = {g: n for p, g, n in rows if p in mine and g}
+    if not mine <= {p for p, _, _ in rows} or [p for p, g, _ in rows if g in groups and p not in mine]:
+        return None
+    for x in lv.stdout.splitlines():
+        g, attr = [c.strip() for c in x.split("|")]
+        if g in groups and attr[5:6] == "o":
+            return None
+    return groups
+
+
+def gone():
+    """Drive folders whose drive was taken out: {folder name: folder}. A RAID that isn't running doesn't count."""
+    here = {x["uuid"] for d in blocks() for x in [d, *below(d)] if x.get("uuid")}
+    raids = {m.get("name") for m in load(MEMORY, {}).values()}
+    return {Path(at).name: at for at, src in fstab().items() if at != MAIN and src.startswith("UUID=") and src[5:] not in here and Path(at).name not in raids
+            and not A.mounted(at) and not (Path(at).is_dir() and any(Path(at).iterdir()))}
+
+
 def drives(health=False):
     """Every drive in the server, with the reason when it has to be left alone."""
     all_blocks, used, tab, running, mem = blocks(), binds(), fstab(), arrays(), load(MEMORY, {})
@@ -281,7 +314,11 @@ def drives(health=False):
         elif not o["id"]:
             o.update(state="used", about="No serial number", lock="It has no serial number, so it can't be told apart safely")
         elif [x for x in kids if x["type"] != "part"] or [x for x in [d, *kids] if x.get("fstype") in ("LVM2_member", "crypto_LUKS", "zfs_member")]:
-            o.update(state="used", about="Used by another part of the system", lock="Another part of the system uses it")
+            old_lvm = old_volumes(d)
+            if old_lvm is None:
+                o.update(state="used", about="Used by another part of the system", lock="Another part of the system uses it")
+            else:
+                o.update(about="Has an old setup from another system" + (f" ({', '.join(sorted(old_lvm.values()))})" if old_lvm else ""))
         elif data:
             at = data[0]
             ok = A.mounted(at)
@@ -345,7 +382,7 @@ def info(_):
     running = {a["uuid"] for a in av if a["size"]}
     lost = [{"uuid": u, "name": m.get("name", "RAID"), "drives": [x["name"] for x in m["members"].values()]} for u, m in mem.items() if u not in running]
     when = re.search(r"@(\d+)", run("systemctl", "show", "mdcheck_start.timer", "-p", "NextElapseUSecRealtime", "--timestamp=unix").stdout)
-    return {"drives": ds, "arrays": [o for o in out if o["size"]], "lost": lost, "next_check": int(when[1]) if when else 0, "kept": kept(), "starter": starter(), "taken": sorted(p.name for p in SRV.iterdir())}
+    return {"drives": ds, "arrays": [o for o in out if o["size"]], "lost": lost, "next_check": int(when[1]) if when else 0, "kept": kept(), "starter": starter(), "taken": sorted({p.name for p in SRV.iterdir()} - set(gone()))}
 
 
 # ---------- small steps ----------
@@ -527,6 +564,11 @@ def erase(x, least=0):
             must("mdadm", "--stop", a["dev"])  # only a leftover that never started
     for b in blocks():
         if b["path"] == dev:
+            for g in old_volumes(b) or {}:
+                must("vgchange", "-an", "--select", f"vg_uuid={g}")  # it stops by itself when something still has it open
+    run("udevadm", "settle", "-t", "15")
+    for b in blocks():
+        if b["path"] == dev:
             for c in b.get("children") or []:
                 must("wipefs", "-a", "-q", c["path"])
     must("wipefs", "-a", "-q", dev)
@@ -604,7 +646,7 @@ def move_in(dev, line, me):
 
 # ---------- the long jobs ----------
 def build(d):
-    kind, name = d.get("kind"), str(d.get("name") or "").strip()
+    kind, name = d.get("kind"), re.sub(r"[\s_-]+", "-", str(d.get("name") or "").strip())
     if kind not in KINDS:
         raise No("Unknown RAID type.")
     level, fewest, title = KINDS[kind]
@@ -614,7 +656,8 @@ def build(d):
     xs = chosen(d, fewest, 1 if kind == "single" else 8)
     ats = [x["at"] for x in xs if x["at"]]
     moving = name == "Storage" and starter()
-    if not moving and (name.lower() in [p.name.lower() for p in SRV.iterdir()] or any(str(n).lower() == name.lower() for n, _ in A.sections(A.CONF.read_text(encoding="utf-8")) if n) or any(Path(a).name.lower() == name.lower() for a in fstab())):
+    away = next((at for n, at in gone().items() if n.lower() == name.lower()), None)  # the name of a drive that was taken out
+    if not moving and not away and (name.lower() in [p.name.lower() for p in SRV.iterdir()] or any(str(n).lower() == name.lower() for n, _ in A.sections(A.CONF.read_text(encoding="utf-8")) if n) or any(Path(a).name.lower() == name.lower() for a in fstab())):
         raise No("That name is already in use.")
     if name.lower() in A.RESERVED:
         raise No("That name can't be used.")
@@ -659,6 +702,13 @@ def build(d):
                     long("rsync", "-aHAX", "--numeric-ids", "--delete", "--exclude=/lost+found", f"{x['at']}/", f"{store / Path(x['at']).name}/")
                 run("sync")
             release(xs)
+            if away:
+                say(f"The drive that was called {Path(away).name} is no longer in the server, so its name is used for the new one")
+                edit_shares([away])
+                edit_fstab([away])
+                edit_apps([away])
+                if Path(away).is_dir():
+                    Path(away).rmdir()
             for x in xs:
                 x["to_raid"], x["label"], x["at"] = level is not None, Path(x["at"]).name, ""
             erased = True
