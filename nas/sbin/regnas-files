@@ -1,0 +1,741 @@
+#!/usr/bin/env python3
+"""REGTeches - the file manager behind the Control Panel (Ronald Goodchild)
+
+  regnas-files call  < JSON     quick things, answered in JSON: drives, list, search, size, new, rename, trash, check, start...
+  regnas-files run ID           one copy, move or empty-the-trash job, started by regnas-control as a system job of its own
+
+It runs as admin, not as root, and can only write on the data drives. A file is copied to a hidden folder on the
+new drive, read back and compared, and only then gets its real name. A moved file is deleted after that, never before.
+"""
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT, RUN = os.environ.get("FILES_ROOT", "/srv"), Path(os.environ.get("FILES_RUN", "/run/regnas-files"))
+OWN = ".file-manager"                                   # on every drive: trash/ and tmp/
+READONLY = {"Backups": "Backups are only made by the backup jobs", "RAID-kept-files": "These copies belong to the RAID page"}
+HIDDEN = {"lost+found", OWN}
+SPARE = int(os.environ.get("FILES_SPARE", 1 << 30))     # stays free on a drive, and more on the system drive
+LIBC = ctypes.CDLL(None, use_errno=True)
+MOST, HITS, CHUNK = 5000, 300, 4 << 20
+
+
+class No(Exception):
+    """It can't be done; the text is shown to the user."""
+
+
+class Stop(Exception):
+    pass
+
+
+def room(full):
+    """How much can still be put there."""
+    return max(0, shutil.disk_usage(full).free - SPARE * (5 if os.stat(full).st_dev == os.stat("/").st_dev else 1))
+
+
+def human(b):
+    for u in ("bytes", "KB", "MB", "GB", "TB"):
+        if b < 1000 or u == "TB":
+            return f"{b:.0f} {u}" if u == "bytes" or b >= 100 else f"{b:.1f} {u}"
+        b /= 1000
+
+
+def plural(n, word):
+    return f"{n:,} {word}{'' if n == 1 else 's'}"
+
+
+def why(e):
+    return {errno.EACCES: "no permission", errno.EPERM: "no permission", errno.ENOSPC: "the drive is full", errno.EIO: "the drive reported an error", errno.EROFS: "the drive is read-only", errno.ENOENT: "it is no longer there", errno.ENAMETOOLONG: "the name is too long", errno.ENOTEMPTY: "it is not empty"}.get(e.errno, e.strerror or type(e).__name__)
+
+
+# ---------- where things are ----------
+def drives():
+    """The names of everything mounted right under /srv. Storage can also be a folder of the system drive, mounted there."""
+    out = set()
+    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            at = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4])
+            if os.path.dirname(at) == ROOT:
+                out.add(os.path.basename(at))
+    return sorted(out)
+
+
+def used_folders():
+    """Folders that an app or a network share needs: their contents can change, but not their own name or place.
+    regnas-control looks them up, because only root may ask Docker. None when Docker gave no answer."""
+    return json.loads(os.environ.get("FILES_APPS", "null"))
+
+
+def fixed(full, used):
+    """Why this folder has to keep its name and place, or nothing."""
+    if used is None:
+        return "Docker isn't answering, so it isn't clear which apps use this folder"
+    by = sorted({n for p, n in used if p == full or p.startswith(full + "/")})
+    return "Used by " + ", ".join(by) if by else ""
+
+
+class Place:
+    """A checked spot on one of the drives."""
+
+    def __init__(self, drive, path="", folder=False, write=False):
+        if drive not in drives():
+            raise No(f"{str(drive)[:40]} is not connected.")
+        if not isinstance(path, str) or "\0" in path:
+            raise No("That is not a valid place.")
+        self.drive, self.parts = drive, [p for p in path.split("/") if p]
+        if any(p in (".", "..") for p in self.parts) or (self.parts and self.parts[0] in HIDDEN):
+            raise No("That is not a valid place.")
+        self.base = f"{ROOT}/{drive}"
+        self.full = "/".join([self.base, *self.parts])
+        up = self.full if folder else os.path.dirname(self.full)
+        if self.parts:
+            try:
+                same = os.lstat(up).st_dev == os.lstat(self.base).st_dev and stat.S_ISDIR(os.lstat(up).st_mode)
+            except OSError as e:
+                raise No(f"{'/'.join(self.parts)}: {why(e)}.")
+            if not same or os.path.realpath(up) != os.path.realpath(self.base) + up[len(self.base):]:
+                raise No("Links to other places can't be opened here.")
+        self.why = READONLY.get(self.parts[0], "") if self.parts else ""
+        if write and self.why:
+            raise No(self.why + ".")
+
+    @property
+    def name(self):
+        return self.parts[-1] if self.parts else self.drive
+
+    @property
+    def path(self):
+        return "/".join(self.parts)
+
+
+def picked(d, change):
+    """The files and folders the user ticked in one folder."""
+    names = d.get("names")
+    if not isinstance(names, list) or not names or len(names) > MOST or any(not isinstance(n, str) or not n or "/" in n for n in names) or len(set(names)) != len(names):
+        raise No("Nothing was picked.")
+    Place(d.get("drive"), d.get("path") or "", folder=True)
+    used = used_folders() if change else []
+    out = []
+    for n in names:
+        p = Place(d["drive"], (d.get("path") or "") + "/" + n, write=change)
+        if not os.path.lexists(p.full):
+            raise No(f"{n} is no longer there.")
+        if change and os.path.isdir(p.full) and (keep := fixed(p.full, used)):
+            raise No(f"{n} has to stay where it is. {keep}.")
+        out.append(p)
+    return out
+
+
+def good_name(n):
+    n = n.strip() if isinstance(n, str) else ""
+    if not n or n in (".", "..") or re.search(r'[\\/:*?"<>|\x00-\x1f]', n) or n.endswith(".") or len(os.fsencode(n)) > 240:
+        raise No('That name can\'t be used. Leave out \\ / : * ? " < > | and a dot at the end.')
+    return n
+
+
+def free_name(full):
+    """name (2).txt when name.txt is taken."""
+    if not os.path.lexists(full):
+        return full
+    head, name = os.path.split(full)
+    dot = 0 if os.path.isdir(full) else name.rfind(".")
+    stem, ext = (name[:dot], name[dot:]) if dot > 0 else (name, "")
+    n = 2
+    while os.path.lexists(f"{head}/{stem} ({n}){ext}"):
+        n += 1
+    return f"{head}/{stem} ({n}){ext}"
+
+
+def own(drive, kind):
+    p = f"{ROOT}/{drive}/{OWN}/{kind}"
+    os.makedirs(p, mode=0o700, exist_ok=True)
+    if os.path.islink(f"{ROOT}/{drive}/{OWN}") or os.path.islink(p):
+        raise No("The file manager's own folder on this drive is not right.")
+    return p
+
+
+def walk(top, until=0, stop=None):
+    """(bytes, files, finished) of a file or folder. Links are not followed."""
+    size = files = 0
+    todo = [top]
+    while todo:
+        x = todo.pop()
+        if stop:
+            stop()
+        if until and time.monotonic() > until:
+            return size, files, False
+        try:
+            st = os.lstat(x)
+            if stat.S_ISDIR(st.st_mode):
+                todo += [e.path for e in os.scandir(x)]
+            else:
+                files += 1
+                size += st.st_size if stat.S_ISREG(st.st_mode) else 0
+        except OSError:
+            pass
+    return size, files, True
+
+
+# ---------- quick things ----------
+def show_drives(d):
+    out = []
+    for n in drives():
+        u = shutil.disk_usage(f"{ROOT}/{n}")
+        out.append({"name": n, "free": u.free, "total": u.total, "used": u.used})
+    return {"drives": out}
+
+
+def entry(e, used, top):
+    st = e.stat(follow_symlinks=False)
+    folder = stat.S_ISDIR(st.st_mode)
+    o = {"n": e.name, "d": folder, "m": int(st.st_mtime)}
+    if not folder:
+        o["s"] = st.st_size
+    if stat.S_ISLNK(st.st_mode):
+        o["l"] = True
+    if folder and (keep := READONLY.get(e.name) if top else None):
+        o["k"] = keep
+    elif folder and (keep := fixed(e.path, used)):
+        o["k"], o["fixed"] = keep, True
+    return o
+
+
+def show(d):
+    p = Place(d.get("drive"), d.get("path") or "", folder=True)
+    used, out, more = used_folders(), [], False
+    try:
+        with os.scandir(p.full) as it:
+            for e in it:
+                if not p.parts and e.name in HIDDEN:
+                    continue
+                if len(out) >= MOST:
+                    more = True
+                    break
+                try:
+                    out.append(entry(e, used, not p.parts))
+                except OSError:
+                    pass
+    except OSError as e:
+        raise No(f"{p.name} can't be opened: {why(e)}.")
+    u = shutil.disk_usage(p.base)
+    return {"items": out, "more": more, "why": p.why, "path": p.path, "free": u.free, "total": u.total}
+
+
+def search(d):
+    p, word = Place(d.get("drive"), d.get("path") or "", folder=True), str(d.get("text") or "").strip().casefold()
+    if not word:
+        raise No("Type a part of the name.")
+    out, until, todo = [], time.monotonic() + 20, [p.full]
+    while todo and len(out) < HITS and time.monotonic() < until:
+        here = todo.pop(0)
+        try:
+            for e in os.scandir(here):
+                if here == p.base and e.name in HIDDEN:
+                    continue
+                folder = e.is_dir(follow_symlinks=False)
+                if folder:
+                    todo.append(e.path)
+                if word in e.name.casefold():
+                    st = e.stat(follow_symlinks=False)
+                    out.append({"n": e.name, "in": here[len(p.base) + 1:], "d": folder, "m": int(st.st_mtime), **({} if folder else {"s": st.st_size})})
+        except OSError:
+            pass
+    return {"items": out[:HITS], "more": bool(todo) or len(out) >= HITS}
+
+
+def size(d):
+    total = files = 0
+    done, until = True, time.monotonic() + 40
+    for p in picked(d, False):
+        s, f, ok = walk(p.full, until)
+        total, files, done = total + s, files + f, done and ok
+    return {"size": total, "files": files, "done": done}
+
+
+def new(d):
+    p = Place(d.get("drive"), d.get("path") or "", folder=True, write=True)
+    name = good_name(d.get("name"))
+    if not p.parts and (name in HIDDEN or name in READONLY):
+        raise No("That name is used by the server.")
+    try:
+        os.mkdir(f"{p.full}/{name}", 0o770)
+    except FileExistsError:
+        raise No(f"{name} already exists.")
+    return {"text": f"{name} made"}
+
+
+def rename(d):
+    p, name = picked(d, True)[0], good_name(d.get("to"))
+    if len(p.parts) == 1 and (name in HIDDEN or name in READONLY):
+        raise No("That name is used by the server.")
+    to = f"{os.path.dirname(p.full)}/{name}"
+    if os.path.lexists(to) and not os.path.samefile(p.full, to):
+        raise No(f"{name} already exists.")
+    os.rename(p.full, to)
+    return {"text": f"Renamed to {name}"}
+
+
+def discard(full, drive, path):
+    """Into the trash of its own drive, which takes no time and no space."""
+    top = own(drive, "trash")
+    for n in range(1000):
+        box = f"{top}/{time.time_ns() // 1000000}-{n}"
+        try:
+            os.mkdir(box, 0o700)
+            break
+        except FileExistsError:
+            pass
+    os.mkdir(box + "/data", 0o700)
+    with open(box + "/info.json", "w") as f:
+        json.dump({"path": path, "at": int(time.time())}, f)
+    try:
+        os.rename(full, f"{box}/data/{os.path.basename(path)}")
+    except OSError:
+        shutil.rmtree(box, ignore_errors=True)
+        raise
+
+
+def trash(d):
+    todo, n = picked(d, True), 0
+    for p in todo:
+        try:
+            discard(p.full, p.drive, p.path)
+            n += 1
+        except OSError as e:
+            raise No(f"{p.name} can't be deleted: {why(e)}." + (f" {n} before it are in the trash." if n else ""))
+    return {"text": f"{plural(n, 'item')} moved to the trash"}
+
+
+def boxes(drive):
+    out = []
+    top = f"{ROOT}/{drive}/{OWN}/trash"
+    try:
+        found = os.listdir(top)
+    except OSError:
+        return out
+    for b in found:
+        try:
+            info = json.loads(Path(top, b, "info.json").read_text())
+            name = os.path.basename(info["path"])
+            st = os.lstat(f"{top}/{b}/data/{name}")
+        except (OSError, ValueError, KeyError):
+            continue
+        folder = stat.S_ISDIR(st.st_mode)
+        out.append({"id": b, "n": name, "in": os.path.dirname(info["path"]), "m": info.get("at", 0), "d": folder, **({} if folder else {"s": st.st_size})})
+    return sorted(out, key=lambda x: -x["m"])
+
+
+def show_trash(d):
+    Place(d.get("drive"))
+    return {"items": boxes(d["drive"])[:MOST]}
+
+
+def restore(d):
+    drive, ids, n, last = d.get("drive"), d.get("ids"), 0, ""
+    Place(drive)
+    here = {b["id"]: b for b in boxes(drive)}
+    if not isinstance(ids, list) or not ids or any(i not in here for i in ids):
+        raise No("Nothing was picked.")
+    for i in ids:
+        b = here[i]
+        path = Place(drive)
+        for part in b["in"].split("/") if b["in"] else []:  # the folder it came from may be gone
+            path = Place(drive, path.path + "/" + part, write=True)
+            if not os.path.lexists(path.full):
+                os.mkdir(path.full, 0o770)
+        to = free_name(Place(drive, b["in"] + "/" + b["n"], write=True).full)
+        box = f"{ROOT}/{drive}/{OWN}/trash/{i}"
+        os.rename(f"{box}/data/{b['n']}", to)
+        shutil.rmtree(box, ignore_errors=True)
+        n, last = n + 1, to[len(f"{ROOT}/{drive}/"):]
+    return {"text": f"Put back: {last}" if n == 1 else f"{n} items put back"}
+
+
+def plan(d):
+    """Checks a copy or move: (picked items, folder it goes to)."""
+    if d.get("kind") not in ("copy", "move"):
+        raise No("Unknown job.")
+    src, to = picked(d, d["kind"] == "move"), d.get("to") or {}
+    dst = Place(to.get("drive"), to.get("path") or "", folder=True, write=True)
+    for p in src:
+        if (dst.full + "/").startswith(p.full + "/"):
+            raise No(f"{p.name} can't go into itself.")
+        if not dst.parts and p.name in READONLY | dict.fromkeys(HIDDEN):
+            raise No(f"The name {p.name} is used by the server on that spot. Pick a folder inside the drive.")
+        if d["kind"] == "move" and os.path.dirname(p.full) == dst.full:
+            raise No("Both sides show the same folder. Open another folder on one side.")
+    if d["kind"] == "move" and not os.access(os.path.dirname(src[0].full), os.W_OK | os.X_OK):
+        raise No("There is no permission to take files out of that folder. Copy them instead.")
+    if not os.access(dst.full, os.W_OK | os.X_OK):
+        raise No(f"There is no permission to add files in {dst.name}.")
+    return src, dst
+
+
+def check(d):
+    src, dst = plan(d)
+    same = [p.name for p in src if os.path.lexists(f"{dst.full}/{p.name}") and p.full != f"{dst.full}/{p.name}"]
+    return {"same": same[:200], "count": len(same), "free": shutil.disk_usage(dst.full).free}
+
+
+def save(job):
+    f = RUN / f"{job['id']}.json"
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(job))
+    tmp.replace(f)
+
+
+def start(d):
+    if d.get("kind") == "empty":
+        Place(d.get("drive"))
+        ids = [b["id"] for b in boxes(d["drive"])]
+        if d.get("ids") is not None:
+            if not isinstance(d["ids"], list) or any(i not in ids for i in d["ids"]):
+                raise No("Nothing was picked.")
+            ids = d["ids"]
+        if not ids:
+            raise No("The trash is already empty.")
+        want, title = {"kind": "empty", "drive": d["drive"], "ids": ids}, f"Deleting {plural(len(ids), 'item')} for good from {d['drive']}"
+    else:
+        src, dst = plan(d)
+        if d.get("same") not in ("skip", "replace", "keep"):
+            raise No("Choose what happens with names that already exist.")
+        what = src[0].name if len(src) == 1 else f"{len(src)} items"
+        want = {"kind": d["kind"], "drive": src[0].drive, "path": d.get("path") or "", "names": [p.name for p in src], "to": {"drive": dst.drive, "path": dst.path}, "same": d["same"]}
+        title = f"{'Copying' if d['kind'] == 'copy' else 'Moving'} {what} to {dst.drive}{'/' + dst.path if dst.parts else ''}"
+    old = sorted(RUN.glob("[0-9]*.json"))
+    for f in old[:-30]:
+        if json.loads(f.read_text()).get("end"):
+            f.unlink()
+    job = {"id": str(time.time_ns() // 1000), "want": want, "title": title, "state": "waiting", "at": int(time.time()), "end": None, "done": 0, "total": 0, "files": 0, "all": 0, "now": "", "notes": [], "text": ""}
+    save(job)
+    return {"id": job["id"], "text": title}
+
+
+# ---------- the long jobs ----------
+class Job:
+    def __init__(self, ident):
+        self.j = json.loads((RUN / f"{ident}.json").read_text())
+        self.stopping, self.saved, self.began, self.skipped, self.bad, self.replaced = False, 0.0, 0.0, 0, 0, 0
+        self.made = []
+        self.waiting, self.heavy, self.failed = [], 0, set()   # copied files that still have to be compared and named
+        signal.signal(signal.SIGTERM, self.halt)
+        signal.signal(signal.SIGINT, self.halt)
+
+    def halt(self, *_):
+        self.stopping = True
+
+    def pause_point(self):
+        if self.stopping:
+            raise Stop
+
+    def tell(self, force=False):
+        now = time.monotonic()
+        if force or now - self.saved > .7:
+            self.saved = now
+            if self.began:
+                self.j["secs"] = round(now - self.began, 1)
+            save(self.j)
+
+    def note(self, full, text):
+        self.bad += 1
+        if len(self.j["notes"]) < 50:
+            self.j["notes"].append(f"{full[len(ROOT) + 1:]}: {text}")
+
+    def moved(self, n):
+        self.j["done"] += n
+        self.tell()
+        self.pause_point()
+
+    def copy_file(self, src, dst, st):
+        """Writes one file to the hidden folder on the new drive. finish_files() does the rest, for small files a group at a time."""
+        tmp = f"{self.tmp}/{self.j['id']}-{len(self.waiting)}"
+        try:
+            sums, fresh = hashlib.blake2b(), 0
+            with open(os.open(src, os.O_RDONLY | os.O_NOFOLLOW), "rb", buffering=0) as a, open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb", buffering=0) as b:
+                while data := a.read(CHUNK):
+                    sums.update(data)
+                    view = memoryview(data)
+                    while view:
+                        view = view[b.write(view):]
+                    fresh += len(data)
+                    if fresh >= 256 << 20:  # so that a stop never has to wait long
+                        os.fdatasync(b.fileno())
+                        fresh = 0
+                    self.moved(len(data))
+            try:
+                shutil.copystat(src, tmp)
+            except OSError:
+                os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        except BaseException:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            raise
+        self.waiting.append((src, dst, st, tmp, sums.digest()))
+        self.heavy += st.st_size
+        if self.heavy > 64 << 20 or len(self.waiting) >= 200:
+            self.finish_files()
+
+    def finish_files(self):
+        """Everything written so far is read back from the drive and compared. What is right gets its name, and for a
+        move the original is deleted once the new names are safely on the drive."""
+        todo, self.waiting, self.heavy, named = self.waiting, [], 0, []
+        if not todo:
+            return
+        try:
+            self.on_disk()
+            for src, dst, st, tmp, want in todo:
+                try:
+                    sums = hashlib.blake2b()
+                    with open(tmp, "rb", buffering=0) as b:
+                        os.posix_fadvise(b.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)  # from the drive, not from memory
+                        while data := b.read(CHUNK):
+                            sums.update(data)
+                            self.moved(len(data))
+                    if sums.digest() != want:
+                        raise No("the copy was not the same as the original")
+                    if self.changed(src, st):
+                        raise No("it changed while it was being copied")
+                    self.settle(tmp, dst)
+                    self.j["files"] += 1
+                    named.append((src, st))
+                except (No, OSError) as e:
+                    self.lost(src, e)
+        finally:  # also after a stop, so that no file is left in both places
+            for x in todo:
+                if os.path.lexists(x[3]):
+                    os.unlink(x[3])
+            if self.move and named:
+                self.on_disk()  # when this fails, nothing is deleted
+                for src, st in named:
+                    try:
+                        if self.changed(src, st):
+                            raise No("copied, but the original changed meanwhile, so it stays too")
+                        os.unlink(src)
+                    except (No, OSError) as e:
+                        self.lost(src, No(f"copied, but the original can't be deleted: {why(e)}") if isinstance(e, OSError) else e)
+
+    def lost(self, src, e):
+        """This file stays where it is, and so do the folders around it."""
+        self.failed.add(os.path.dirname(src))
+        self.note(src, str(e) if isinstance(e, No) else "a file with this name appeared meanwhile" if isinstance(e, FileExistsError) else why(e))
+        if isinstance(e, OSError) and (e.errno in (errno.ENOSPC, errno.EIO, errno.EROFS, errno.ENODEV, errno.ENXIO, errno.EDQUOT) or self.dst.drive not in drives()):
+            raise No(f"Stopped at {os.path.basename(src)}: {why(e)}.")
+
+    def changed(self, src, st):
+        now = os.lstat(src)
+        return (now.st_ino, now.st_size, now.st_mtime_ns) != (st.st_ino, st.st_size, st.st_mtime_ns)
+
+    def on_disk(self):
+        """Waits until the new drive has really written everything."""
+        d = os.open(self.dst.base, os.O_RDONLY)
+        try:
+            if LIBC.syncfs(d):
+                raise OSError(ctypes.get_errno(), "syncfs")
+        finally:
+            os.close(d)
+
+    def settle(self, tmp, dst):
+        """The finished copy gets its real name. An older file with that name goes to the trash."""
+        if self.same == "replace" and os.path.lexists(dst):
+            discard(dst, self.dst.drive, dst[len(self.dst.base) + 1:])
+            self.replaced += 1
+        try:
+            os.link(tmp, dst)  # unlike a rename, this never writes over a file that appeared meanwhile
+        except OSError as e:
+            if e.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS, errno.EMLINK):
+                raise
+            if os.path.lexists(dst):  # USB drives from Windows have no links
+                raise FileExistsError(errno.EEXIST, "exists")
+            return os.rename(tmp, dst)
+        os.unlink(tmp)
+
+    def item(self, src, dst, st=None):
+        """Copies or moves one file or folder. True when nothing was left behind."""
+        self.pause_point()
+        try:
+            st = st or os.lstat(src)
+            taken = os.path.lexists(dst)
+            if self.move and st.st_dev == self.dev and not taken:
+                if stat.S_ISDIR(st.st_mode):
+                    s, n, _ = walk(src)
+                else:
+                    s, n = st.st_size if stat.S_ISREG(st.st_mode) else 0, 1
+                os.rename(src, dst)
+                self.j["files"] += n
+                self.moved(2 * s)
+                return True
+            if stat.S_ISDIR(st.st_mode):
+                if taken and not stat.S_ISDIR(os.lstat(dst).st_mode):
+                    self.note(src, "a file with this name is in the way")
+                    return False
+                if not taken:
+                    os.mkdir(dst, 0o770)
+                    self.made.append((src, dst))
+                whole = True
+                with os.scandir(src) as it:
+                    inside = sorted(e.name for e in it)
+                for n in inside:
+                    whole = self.item(f"{src}/{n}", f"{dst}/{n}") and whole
+                if len(self.waiting) and (self.move or not taken):
+                    self.finish_files()  # before this folder gets its own date, or is taken away
+                whole = whole and src not in self.failed
+                if not taken:
+                    try:
+                        os.chmod(dst, stat.S_IMODE(st.st_mode) | 0o700)
+                    except OSError:
+                        pass  # USB drives from Windows don't keep this
+                    os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+                if self.move and whole:
+                    os.rmdir(src)
+                return whole
+            self.j["now"] = src[len(ROOT) + 1:]
+            self.tell()
+            if taken and self.same != "replace":
+                self.skipped += 1
+                self.moved(2 * st.st_size if stat.S_ISREG(st.st_mode) else 0)
+                return False
+            if taken and stat.S_ISDIR(os.lstat(dst).st_mode):
+                self.note(src, "a folder with this name is in the way")
+                return False
+            if self.move and st.st_dev == self.dev and stat.S_ISREG(st.st_mode):  # same drive: only the old file has to make room
+                self.settle(src, dst)
+                self.j["files"] += 1
+                self.moved(2 * st.st_size)
+                return True
+            if stat.S_ISLNK(st.st_mode):
+                if taken:
+                    discard(dst, self.dst.drive, dst[len(self.dst.base) + 1:])
+                os.symlink(os.readlink(src), dst)
+                os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+                if self.move:
+                    os.unlink(src)
+            elif stat.S_ISREG(st.st_mode):
+                self.copy_file(src, dst, st)
+                return True  # finish_files() counts it, or says what is wrong with it
+            else:
+                self.note(src, "it is not a normal file")
+                return False
+            self.j["files"] += 1
+            return True
+        except OSError as e:
+            self.lost(src, e)
+        return False
+
+    def transfer(self):
+        w = self.j["want"]
+        src, self.dst = plan(w)  # looked up again: the job may have waited
+        self.move, self.same = w["kind"] == "move", w["same"]
+        self.dev = os.lstat(self.dst.full).st_dev if src[0].drive == self.dst.drive else None
+        need = 0
+        for p in src:
+            s, n, _ = walk(p.full, stop=self.pause_point)
+            self.j["total"] += 2 * s
+            self.j["all"] += n
+            if not (self.move and os.lstat(p.full).st_dev == self.dev):
+                need += s
+        if need and need > room(self.dst.full):
+            raise No(f"There is not enough room on {self.dst.drive}: {human(need)} is needed and {human(room(self.dst.full))} can be used. Nothing was changed.")
+        self.tmp = own(self.dst.drive, "tmp")
+        try:
+            for p in src:
+                to = f"{self.dst.full}/{p.name}"
+                self.item(p.full, free_name(to) if self.same == "keep" or to == p.full else to)
+            self.finish_files()
+        except (Stop, No):
+            for a, b in reversed(self.made):  # new folders that got nothing
+                try:
+                    if os.path.isdir(a):
+                        os.rmdir(b)
+                except OSError:
+                    pass
+            raise
+        finally:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+        n = self.j["files"]
+        text = f"{'Moved' if self.move else 'Copied'} {plural(n, 'file')} ({human(self.j['total'] // 2)})" if n else ("Moved" if self.move else "Copied") + ", there were no files inside" if not self.j["all"] else f"Nothing was {'moved' if self.move else 'copied'}"
+        if self.skipped:
+            text += f". Skipped {plural(self.skipped, 'file')} that already existed" + (", so the originals stay" if self.move else "")
+        if self.replaced:
+            text += f". {plural(self.replaced, 'older file')} went to the trash"
+        return text + (f". {plural(self.bad, 'problem')}: the originals of those files are untouched" if self.bad else "") + "."
+
+    def empty(self):
+        w, n = self.j["want"], 0
+        self.j["all"] = len(w["ids"])
+        for i in w["ids"]:
+            self.pause_point()
+            box = f"{ROOT}/{w['drive']}/{OWN}/trash/{i}"
+            if not re.fullmatch(r"\d+-\d+", i) or os.path.islink(os.path.dirname(box)) or not os.path.isdir(box):
+                continue
+            def bad(f, p, e):
+                e = e[1] if isinstance(e, tuple) else e
+                self.note(p, why(e) if isinstance(e, OSError) else str(e))
+            shutil.rmtree(box, **{"onexc" if sys.version_info >= (3, 12) else "onerror": bad})
+            n += 0 if os.path.exists(box) else 1
+            self.j["files"] = n
+            self.tell()
+        return f"{plural(n, 'item')} deleted for good." + (f" {plural(self.bad, 'problem')}." if self.bad else "")
+
+    def run(self):
+        with open(RUN / "lock", "w") as one:
+            while True:  # one job at a time, in the order they came
+                try:
+                    fcntl.flock(one, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if self.stopping:
+                        return self.finish("cancelled", "Cancelled before it started.")
+                    time.sleep(.5)
+            for d in drives():  # what a power cut left behind
+                shutil.rmtree(f"{ROOT}/{d}/{OWN}/tmp", ignore_errors=True)
+            self.j["state"], self.began = "running", time.monotonic()
+            self.tell(True)
+            try:
+                text = self.empty() if self.j["want"]["kind"] == "empty" else self.transfer()
+                return self.finish("failed" if self.bad else "done", text)
+            except Stop:
+                kind = self.j["want"]["kind"]
+                n = plural(self.j["files"], "item" if kind == "empty" else "file")
+                return self.finish("cancelled", f"Cancelled. {n} {'were' if self.j['files'] != 1 else 'was'} already {dict(copy='copied', move='moved', empty='deleted')[kind]}; the rest is where it was.")
+            except No as e:
+                return self.finish("failed", str(e))
+            except Exception as e:
+                self.finish("failed", f"Something went wrong: {why(e) if isinstance(e, OSError) else type(e).__name__}. Files that were not finished are still where they were.")
+                raise
+
+    def finish(self, state, text):
+        self.j.update(state=state, text=text, end=int(time.time()), now="")
+        self.tell(True)
+        print(self.j["title"], "->", text, *self.j["notes"], sep="\n")
+        return 0 if state in ("done", "cancelled") else 1
+
+
+QUICK = {"drives": show_drives, "list": show, "search": search, "size": size, "new": new, "rename": rename, "trash": trash, "trash-list": show_trash, "restore": restore, "check": check, "start": start}
+
+if __name__ == "__main__":
+    os.umask(0o007)
+    if sys.argv[1:] == ["call"]:
+        try:
+            d = json.loads(sys.stdin.read())
+            if d.get("op") not in QUICK:
+                raise No("Unknown action.")
+            print(json.dumps({"ok": True, **QUICK[d["op"]](d)}))
+        except No as e:
+            print(json.dumps({"ok": False, "text": str(e)}))
+        except OSError as e:
+            print(json.dumps({"ok": False, "text": f"That didn't work: {why(e)}."}))
+    elif len(sys.argv) == 3 and sys.argv[1] == "run" and sys.argv[2].isdecimal():
+        sys.exit(Job(sys.argv[2]).run())
+    else:
+        sys.exit("usage: regnas-files call | run ID")

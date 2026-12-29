@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>File Manager</title>
+<!-- REGTeches Control Panel. Author: Ronald Goodchild -->
+<style nonce="__NONCE__">
+*{box-sizing:border-box;margin:0}
+:root{--glass:rgba(16,34,68,.78);--line:rgba(255,255,255,.16);--dim:rgba(255,255,255,.74);--blue:#2f7df0;color-scheme:dark}
+html,body{height:100%}
+body{display:flex;flex-direction:column;height:100dvh;font:14px/1.4 Inter,"Segoe UI Variable","Segoe UI",system-ui,sans-serif;color:#fff;background:#12305c;overflow:hidden}
+#wall{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;filter:brightness(.5);z-index:-1}
+button,input,select{font:inherit;color:inherit}button{background:none;border:0;cursor:pointer}
+:focus-visible{outline:3px solid #7cc0ff;outline-offset:1px;border-radius:9px}[hidden]{display:none!important}
+header{display:flex;align-items:center;gap:10px;padding:12px 16px;flex-wrap:wrap}h1{font-size:20px;margin-right:auto}h2{font-size:17px}
+.btn{padding:8px 13px;border-radius:12px;background:rgba(255,255,255,.15);font-weight:600;white-space:nowrap;text-decoration:none;color:#fff;font-size:13.5px}
+.btn:hover{background:rgba(255,255,255,.27)}.btn.go{background:var(--blue)}.btn.go:hover{background:#4d92f7}.btn.stop{background:#a32638}.btn.stop:hover{background:#c23449}.btn:disabled{opacity:.42;cursor:not-allowed}
+#panes{flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:0 16px 12px}
+.pane{display:flex;flex-direction:column;min-width:0;min-height:0;border-radius:20px;background:var(--glass);border:1.5px solid var(--line);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);overflow:hidden}
+.pane.on{border-color:#5aa2ff}
+.head{padding:11px 13px 8px;display:grid;gap:8px}.line{display:flex;gap:8px;align-items:center;min-width:0}
+select,input[type=search],input[type=text]{padding:8px 11px;border-radius:11px;border:1px solid var(--line);background:rgba(6,16,36,.7);min-width:0}option{background:#10244a}
+.line select{flex:1 1 150px;font-weight:600}.line input{flex:1 1 90px}
+.crumbs{display:flex;flex-wrap:wrap;gap:2px;font-size:13.5px;align-items:center;min-height:27px}.crumbs button{padding:3px 7px;border-radius:8px;overflow-wrap:anywhere;text-align:left}.crumbs button:hover{background:rgba(255,255,255,.17)}.crumbs span{color:var(--dim)}
+.note{padding:7px 14px;background:rgba(138,90,0,.6);font-size:13px}
+.cols,.item{display:grid;grid-template-columns:34px minmax(0,1fr) 84px 92px;align-items:center;gap:6px;padding:0 12px 0 8px}
+.cols{border-block:1px solid var(--line);background:rgba(6,16,36,.45);font-size:12.6px;color:var(--dim)}.cols button{padding:7px 2px;text-align:left}.cols button:hover{color:#fff}.cols .n,.item .n{text-align:right}
+.list{flex:1;overflow:auto;min-height:0;overscroll-behavior:contain}
+.item{min-height:39px;border-bottom:1px solid rgba(255,255,255,.07);cursor:default}.item:hover{background:rgba(255,255,255,.08)}.item.sel{background:rgba(47,125,240,.38)}
+.item .name{display:flex;gap:9px;align-items:center;min-width:0;text-align:left}.item .name b{display:block;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.item button.name:hover b{text-decoration:underline}.item small{display:block;color:var(--dim);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.name>span{min-width:0}.name>span:first-child{flex:none;width:22px;text-align:center}
+.item .n{font-size:12.6px;color:var(--dim);white-space:nowrap}
+input[type=checkbox]{width:19px;height:19px;accent-color:#2f7df0;margin:0 auto;cursor:pointer}
+.empty{padding:34px 18px;text-align:center;color:var(--dim)}
+.foot{padding:9px 12px;border-top:1px solid var(--line);background:rgba(6,16,36,.45);display:grid;gap:8px}.foot .info{font-size:12.8px;color:var(--dim);min-height:18px;overflow-wrap:anywhere}.acts{display:flex;gap:7px;flex-wrap:wrap}
+#tabs{display:none}
+#jobs{padding:0 16px 12px;display:grid;gap:8px;max-height:36vh;overflow:auto;flex:none}
+.job{display:flex;gap:7px 12px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-radius:16px;background:var(--glass);border:1px solid var(--line)}.job .t{flex:1 1 260px;min-width:0}.job b{display:block;overflow-wrap:anywhere}.job small{color:var(--dim);overflow-wrap:anywhere;display:block}.job.bad{border-color:#ff6b6b}.job.ok{border-color:#2aa36b}
+progress{width:100%;height:9px;margin:5px 0 2px;accent-color:#4d92f7;display:block}
+dialog{margin:auto;width:min(480px,calc(100% - 26px));max-height:88vh;overflow:auto;padding:22px;border-radius:22px;border:1px solid var(--line);background:#10244a;color:#fff;box-shadow:0 30px 80px rgba(0,0,0,.6)}dialog::backdrop{background:rgba(4,12,28,.65)}
+dialog p{margin:9px 0;color:var(--dim);overflow-wrap:anywhere}dialog input[type=text]{width:100%;margin-top:6px}dialog .acts{justify-content:flex-end;margin-top:18px}
+.opt{display:flex;gap:11px;align-items:flex-start;padding:9px 0;border-top:1px solid rgba(255,255,255,.1);cursor:pointer}.opt input{margin-top:3px;accent-color:#2f7df0}.opt small{color:var(--dim);display:block}
+#derr{color:#ffb3bd;min-height:20px}#derr:empty{display:none}
+#toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);max-width:calc(100% - 30px);padding:12px 20px;border-radius:16px;background:#1f7a4d;font-weight:600;box-shadow:0 12px 34px rgba(0,0,0,.5);z-index:9}#toast.bad{background:#a32638}
+@media(max-width:820px){header{padding:10px 12px}h1{font-size:17px}#panes{grid-template-columns:1fr;padding:0 10px 10px}#jobs{padding:0 10px 10px}
+ #tabs{display:grid;grid-template-columns:1fr 1fr;gap:7px;padding:0 10px 9px}#tabs button{padding:8px 10px;border-radius:12px;background:rgba(6,16,36,.65);border:1.5px solid transparent;text-align:left;min-width:0}#tabs button[aria-pressed=true]{border-color:#5aa2ff;background:var(--glass)}#tabs b,#tabs small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#tabs small{color:var(--dim)}
+ .line{flex-wrap:wrap}.line select{flex:1 1 100%}.pane:not(.on){display:none}.cols,.item{grid-template-columns:38px minmax(0,1fr) 74px}.cols .when,.item .when{display:none}.item{min-height:47px}select,input[type=search],input[type=text]{font-size:16px}}
+@media(prefers-reduced-motion:no-preference){.item,.btn{transition:background .1s}}
+</style>
+</head>
+<body>
+<img id="wall" src="wallpaper.jpg" alt="">
+<header><h1>📁 File Manager</h1><a class="btn" href="./">🎛️ Control Panel</a></header>
+<div id="tabs" aria-label="Side"></div>
+<main id="panes"></main>
+<div id="jobs" aria-live="polite"></div>
+<dialog id="dlg" aria-labelledby="dtitle"><form method="dialog"></form></dialog>
+<div id="toast" role="status" hidden></div>
+<script nonce="__NONCE__">
+const $=s=>document.querySelector(s);let store={};try{store=localStorage}catch(e){}
+const el=(t,c,...k)=>{const e=document.createElement(t);if(c)e.className=c;e.append(...k.filter(x=>x!=null));return e};
+const btn=(text,fn,c)=>{const b=el('button','btn'+(c?' '+c:''),text);b.type='button';b.onclick=fn;return b};
+const plural=(n,w)=>`${n.toLocaleString()} ${w}${n===1?'':'s'}`;
+const human=b=>{let i=0;while(b>=1000&&i<4){b/=1000;i++}return(i&&b<100?b.toFixed(1):Math.round(b))+' '+['bytes','KB','MB','GB','TB'][i]};
+const when=s=>{const d=new Date(s*1000);return d.toDateString()===new Date().toDateString()?d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):d.toLocaleDateString([],{year:'2-digit',month:'numeric',day:'numeric'})};
+const time=s=>s<60?`${Math.max(1,Math.round(s))} sec`:s<3600?`${Math.round(s/60)} min`:`${Math.floor(s/3600)} h ${Math.round(s%3600/60)} min`;
+let touched=Date.now();for(const e of ['pointerdown','keydown','wheel'])addEventListener(e,()=>touched=Date.now(),{passive:true});
+let tt;function toast(text,bad){const t=$('#toast');t.textContent=text;t.className=bad?'bad':'';t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,bad?8000:4000)}
+async function api(op,more){const r=await fetch('api/files',{method:'POST',headers:{'Content-Type':'application/json','X-RegNAS':'control',...(Date.now()-touched>60000?{'X-Idle':'1'}:{})},body:JSON.stringify({op,...more}),signal:AbortSignal.timeout(70000)});
+ const d=await r.json().catch(()=>({text:'The server gave no answer.'}));if(r.status===401||r.status===403){location.replace('./#files');throw{quiet:true}}if(!r.ok)throw{text:d.text};return d}
+const fail=e=>{if(!e.quiet)toast(e.text||'The server is not answering.',true)};
+const ICONS={jpg:'🖼️',jpeg:'🖼️',png:'🖼️',gif:'🖼️',webp:'🖼️',heic:'🖼️',mp4:'🎬',mkv:'🎬',mov:'🎬',avi:'🎬',mp3:'🎵',flac:'🎵',m4a:'🎵',wav:'🎵',pdf:'📕',zip:'🗜️',zst:'🗜️',gz:'🗜️','7z':'🗜️',rar:'🗜️',iso:'💿',img:'💿',exe:'⚙️',msi:'⚙️'};
+const icon=x=>x.d?(x.k?'🔒':'📁'):x.l?'🔗':ICONS[x.n.split('.').pop().toLowerCase()]||'📄';
+let DR=[],active=0,jobs=[];
+const P=[0,1].map(i=>{let s={};try{s=JSON.parse(store['fm'+i]||'{}')}catch(e){}return{i,drive:s.drive,path:s.path||'',items:[],sel:new Set(),sort:'n',down:false,mode:'files',text:'',why:'',busy:false,ask:0}});
+const other=p=>P[1-p.i],where=p=>p.drive+(p.path?'/'+p.path:'');
+
+async function open(p,drive,path,quiet){const my=++p.ask,same=p.drive===drive&&p.path===path&&p.mode==='files';p.busy=!quiet;if(!quiet)draw(p);
+ try{const d=await api('list',{drive,path});if(my!==p.ask)return;const sel=same?new Set([...p.sel].filter(n=>d.items.some(x=>x.n===n))):new Set();Object.assign(p,{drive,path:d.path,items:d.items,more:d.more,why:d.why,free:d.free,total:d.total,sel,mode:'files',text:same?p.text:'',info:quiet?p.info:'',busy:false});try{store['fm'+p.i]=JSON.stringify({drive,path:d.path})}catch(e){}draw(p,!same);return true}
+ catch(e){if(my!==p.ask)return;p.busy=false;if(path&&!quiet&&e.text&&!same)fail(e);if(path&&!e.quiet&&e.text)return open(p,drive,path.split('/').slice(0,-1).join('/'),false);if(!quiet)fail(e);draw(p)}}
+async function trash(p,quiet){const my=++p.ask;p.busy=!quiet;if(!quiet)draw(p);try{const d=await api('trash-list',{drive:p.drive});if(my!==p.ask)return;Object.assign(p,{mode:'trash',items:d.items,sel:new Set(quiet?[...p.sel].filter(i=>d.items.some(x=>x.id===i)):[]),more:false,why:'',text:'',info:'',busy:false});draw(p,!quiet)}catch(e){if(my!==p.ask)return;p.busy=false;draw(p);fail(e)}}
+async function search(p,text){if(!text.trim())return open(p,p.drive,p.path);const my=++p.ask;p.busy=true;p.text=text;draw(p);try{const d=await api('search',{drive:p.drive,path:p.path,text});if(my!==p.ask)return;Object.assign(p,{mode:'search',items:d.items,sel:new Set(),more:d.more,busy:false,info:''});draw(p,true)}catch(e){p.busy=false;draw(p);fail(e)}}
+const refresh=()=>Promise.all([drives(),...P.map(p=>p.busy?null:p.mode==='files'?open(p,p.drive,p.path,true):p.mode==='trash'?trash(p,true):null)]);
+async function drives(){try{DR=(await api('drives')).drives}catch(e){fail(e)}}
+const key=(p,x)=>p.mode==='trash'?x.id:x.n;
+function sorted(p){const f={n:(a,b)=>a.n.localeCompare(b.n,undefined,{numeric:true,sensitivity:'base'}),s:(a,b)=>(a.s||0)-(b.s||0),m:(a,b)=>a.m-b.m}[p.sort];return[...p.items].sort((a,b)=>(p.mode==='files'?(b.d?1:0)-(a.d?1:0):0)||(p.down?-1:1)*f(a,b)||a.n.localeCompare(b.n))}
+function activate(i){if(active===i)return;active=i;P.forEach(p=>p.el.classList.toggle('on',p.i===i));tabs()}
+function tabs(){$('#tabs').replaceChildren(...P.map(p=>{const b=el('button','',el('b','',(p.i?'Right: ':'Left: ')+(p.drive||'')),el('small','',p.mode==='trash'?'Trash':p.path||'Top folder'));b.setAttribute('aria-pressed',active===p.i);b.onclick=()=>activate(p.i);return b}))}
+
+function draw(p,top){const first=!p.el;if(first){p.el=el('section','pane'+(p.i===active?' on':''));p.el.setAttribute('aria-label',p.i?'Right side':'Left side');p.el.addEventListener('pointerdown',()=>activate(p.i),true);p.el.addEventListener('focusin',()=>activate(p.i));$('#panes').append(p.el)}
+ const old=p.el.querySelector('.list'),pos=top||!old?0:old.scrollTop,typing=document.activeElement===p.find;
+ const s=el('select');s.setAttribute('aria-label','Drive');for(const d of DR){const o=el('option','',`💽 ${d.name}  (${human(d.free)} free)`);o.value=d.name;s.append(o)}s.value=p.drive;s.onchange=()=>open(p,s.value,'');
+ if(!p.find){p.find=el('input');p.find.type='search';p.find.placeholder='🔍 Search';p.find.setAttribute('aria-label','Search in this folder');p.find.onkeydown=e=>{if(e.key==='Enter')search(p,p.find.value);if(e.key==='Escape'){p.find.value='';search(p,'')}};p.find.addEventListener('search',()=>{if(!p.find.value&&p.mode==='search')search(p,'')})}if(!typing)p.find.value=p.text;
+ const t=btn(p.mode==='trash'?'✕ Close trash':'🗑️ Trash',()=>p.mode==='trash'?open(p,p.drive,p.path):trash(p));
+ const crumbs=el('nav','crumbs');crumbs.setAttribute('aria-label','Folder');
+ if(p.mode==='trash')crumbs.append(el('b','','Trash of '+p.drive));else{const parts=p.path?p.path.split('/'):[];[p.drive||'',...parts].forEach((n,i)=>{if(i)crumbs.append(el('span','','›'));const b=el('button','',n);b.type='button';b.onclick=()=>open(p,p.drive,parts.slice(0,i).join('/'));crumbs.append(b)});if(p.mode==='search')crumbs.append(el('span','',`› found for "${p.text}"`))}
+ const head=el('div','head',el('div','line',s,p.find,t),crumbs);
+ const all=el('input');all.type='checkbox';all.setAttribute('aria-label','Pick everything');all.disabled=p.mode==='search'||!p.items.length;all.checked=p.items.length>0&&p.sel.size===p.items.length;all.indeterminate=p.sel.size>0&&!all.checked;all.onchange=()=>{p.sel=new Set(all.checked?p.items.map(x=>key(p,x)):[]);p.info='';draw(p)};
+ const col=(k,text,c)=>{const b=el('button',c,text+(p.sort===k?(p.down?' ↓':' ↑'):''));b.type='button';b.onclick=()=>{p.down=p.sort===k?!p.down:k!=='n';p.sort=k;draw(p,true)};return b};
+ const cols=el('div','cols',all,col('n','Name',''),col('s','Size','n'),col('m',p.mode==='trash'?'Deleted':'Changed','n when'));
+ const list=el('div','list');
+ if(p.busy)list.append(el('p','empty','Opening...'));else if(!p.items.length)list.append(el('p','empty',p.mode==='trash'?'The trash is empty.':p.mode==='search'?'Nothing found.':'This folder is empty.'));
+ else for(const x of sorted(p))list.append(row(p,x));
+ if(p.more&&!p.busy)list.append(el('p','empty',p.mode==='search'?'There may be more. Type more of the name.':'Only the first 5,000 are shown. Use Search for the rest.'));
+ p.foot=el('div','foot');p.el.replaceChildren(head,...(p.why?[el('p','note',`🔒 ${p.why}. You can copy from here, but not change it.`)]:[]),cols,list,p.foot);foot(p);list.scrollTop=pos;if(typing)p.find.focus();tabs();if(!first)foot(other(p))}
+function row(p,x){const k=key(p,x),r=el('div','item'+(p.sel.has(k)?' sel':'')),c=el('input');c.type='checkbox';c.checked=p.sel.has(k);c.setAttribute('aria-label','Pick '+x.n);c.hidden=p.mode==='search';
+ const pick=on=>{on?p.sel.add(k):p.sel.delete(k);p.info='';c.checked=on;r.classList.toggle('sel',on);const a=p.el.querySelector('.cols input');a.checked=p.sel.size===p.items.length;a.indeterminate=p.sel.size>0&&!a.checked;foot(p)};
+ c.onchange=()=>pick(c.checked);
+ const goes=p.mode==='search'||(p.mode==='files'&&x.d),text=el('span','',el('b','',x.n));const under=p.mode!=='files'?(x.in?'in '+x.in:'in the top folder'):x.k;if(under)text.append(el('small','',under));
+ const n=el(goes?'button':'div','name',el('span','',icon(x)),text);n.title=x.n;if(goes){n.type='button';n.onclick=()=>p.mode==='search'?open(p,p.drive,x.d?(x.in?x.in+'/':'')+x.n:x.in).then(()=>{if(!x.d&&p.items.some(y=>y.n===x.n)){p.sel=new Set([x.n]);draw(p);p.el.querySelector('.item.sel')?.scrollIntoView({block:'center'})}}):open(p,p.drive,(p.path?p.path+'/':'')+x.n)}
+ r.append(c,n,el('span','n',x.d?'':human(x.s||0)),el('span','n when',when(x.m)));
+ if(p.mode!=='search')r.onclick=e=>{if(!e.target.closest('button,input'))pick(!p.sel.has(k))};return r}
+function foot(p){if(!p.foot)return;const n=p.sel.size,q=other(p),picked=p.items.filter(x=>p.sel.has(key(p,x))),bytes=picked.reduce((a,x)=>a+(x.s||0),0),stuck=picked.find(x=>x.k),info=el('div','info');
+ info.textContent=p.info||(n?`${plural(n,'item')} picked${bytes?`, ${human(bytes)} in files`:''}`:p.mode==='files'?`${plural(p.items.length,'item')}${p.total?`, ${human(p.free)} free of ${human(p.total)}`:''}`:p.mode==='trash'?'Trash keeps using space until you delete it for good.':'Click a result to go there.');
+ const b=(text,fn,off,c,tip)=>{const x=btn(text,fn,c);x.disabled=!!off;if(tip)x.title=tip;return x};let a=[];
+ if(p.mode==='trash')a=[b('↩ Put back',()=>back(p),!n,'go'),b('Delete for good',()=>gone(p,[...p.sel]),!n,'stop'),b('Empty the trash',()=>gone(p),!p.items.length)];
+ else if(p.mode==='files'){const to=q.mode==='files'&&q.drive&&!q.why&&!q.busy,tip=to?'To '+where(q):q.why?`${q.why}.`:'Open a folder on the other side first',l=!p.i;
+  a=[b(l?'Copy →':'← Copy',()=>send(p,'copy'),!n||!to,'go',tip),b(l?'Move →':'← Move',()=>send(p,'move'),!n||!to||p.why||stuck,'go',stuck?stuck.k:tip),b('📁 New folder',()=>make(p),p.why),b('✏️ Rename',()=>rename(p,picked[0]),n!==1||p.why||stuck),b('🗑️ Delete',()=>del(p),!n||p.why||stuck,'',stuck?stuck.k:''),b('📏 Size',()=>measure(p),!n)]}
+ p.foot.replaceChildren(info,el('div','acts',...a))}
+
+function ask(title,body,label,run,danger){const d=$('#dlg'),f=d.querySelector('form'),h=el('h2','',title),E=el('p');h.id='dtitle';E.id='derr';E.setAttribute('role','alert');const go=el('button','btn '+(danger?'stop':'go'),label);go.type='submit';f.replaceChildren(h,...body,E,el('div','acts',btn('Cancel',()=>d.close()),go));
+ f.onsubmit=async e=>{e.preventDefault();go.disabled=true;E.textContent='';try{const r=await run();d.close();if(r&&r.text)toast(r.text)}catch(x){if(!x.quiet)E.textContent=x.text||'The server is not answering.'}go.disabled=false};d.showModal();const i=f.querySelector('input[type=text]');if(i){i.focus();const dot=i.value.lastIndexOf('.');i.setSelectionRange(0,dot>0&&!i.dataset.whole?dot:i.value.length)}}
+async function send(p,kind){const q=other(p),names=[...p.sel],to={drive:q.drive,path:q.path},base={kind,drive:p.drive,path:p.path,names,to};let c;try{c=await api('check',base)}catch(e){return fail(e)}
+ const verb=kind==='copy'?'Copy':'Move',body=[el('p','',`From ${where(p)}`),el('p','',`To ${where(q)}`)];
+ if(c.count){body.push(el('p','',c.count===1?`"${c.same[0]}" already exists there. What should happen?`:`${c.count} of them already exist there, such as "${c.same[0]}". What should happen?`));for(const[v,t,s]of[['skip','Skip files that exist','Folders are joined and only new files are added.'],['replace','Replace them','The older files go to the trash.'],['keep','Keep both','The new one gets a number behind its name.']]){const i=el('input');i.type='radio';i.name='same';i.value=v;i.checked=v==='skip';body.push(el('label','opt',i,el('span','',t,el('small','',s))))}}
+ if(kind==='move')body.push(el('p','','Each file is copied and compared first. Only then is the original deleted.'));
+ ask(`${verb} ${names.length===1?`"${names[0]}"`:plural(names.length,'item')}?`,body,verb,async()=>{const r=await api('start',{...base,same:document.querySelector('#dlg input[name=same]:checked')?.value||'skip'});p.sel=new Set();draw(p);poll();return{text:r.text}})}
+const field=(label,value,whole)=>{const i=el('input');i.type='text';i.value=value;i.maxLength=240;i.autocomplete='off';i.spellcheck=false;if(whole)i.dataset.whole=1;return[el('label','',label,i),i]};
+function make(p){const[l,i]=field('Name','',true);ask('New folder in '+where(p),[l],'Make it',async()=>{const r=await api('new',{drive:p.drive,path:p.path,name:i.value});refresh();return r})}
+function rename(p,x){const[l,i]=field('New name',x.n,x.d);ask('Rename',[l],'Rename',async()=>{const r=await api('rename',{drive:p.drive,path:p.path,names:[x.n],to:i.value});p.sel=new Set();refresh();return r})}
+function del(p){const names=[...p.sel];ask(`Delete ${names.length===1?`"${names[0]}"`:plural(names.length,'item')}?`,[el('p','',`It goes to the trash of ${p.drive}, so you can still put it back.`)],'Move to trash',async()=>{const r=await api('trash',{drive:p.drive,path:p.path,names});p.sel=new Set();refresh();return r},true)}
+async function measure(p){p.info='Counting...';foot(p);try{const d=await api('size',{drive:p.drive,path:p.path,names:[...p.sel]});p.info=`${d.done?'':'More than '}${human(d.size)} in ${plural(d.files,'file')}`}catch(e){p.info='';fail(e)}foot(p)}
+async function back(p){try{const r=await api('restore',{drive:p.drive,ids:[...p.sel]});toast(r.text);refresh()}catch(e){fail(e)}}
+function gone(p,ids){const n=ids?ids.length:p.items.length;ask(`Delete ${plural(n,'item')} for good?`,[el('p','',`This frees space on ${p.drive}. It can't be undone.`)],'Delete for good',async()=>{const r=await api('start',{kind:'empty',drive:p.drive,...(ids?{ids}:{})});poll();return{text:r.text}},true)}
+
+let pt,seen=null;const hidden=new Set();
+async function poll(){clearTimeout(pt);let live=false;if(!document.hidden)try{jobs=(await api('jobs')).jobs;live=jobs.some(j=>!j.end);const done=jobs.filter(j=>j.end).map(j=>j.id);if(seen){const fresh=done.filter(i=>!seen.has(i));if(fresh.length)refresh()}seen=new Set(done);show()}catch(e){if(e.quiet)return}pt=setTimeout(poll,live?1000:5000)}
+function show(){const now=Date.now()/1000,list=jobs.filter(j=>!hidden.has(j.id)&&(!j.end||now-j.end<(j.state==='failed'?3600:90)));$('#jobs').replaceChildren(...list.map(j=>{const t=el('div','t',el('b','',(j.state==='done'?'✅ ':j.state==='failed'?'⚠️ ':j.state==='cancelled'?'✋ ':'')+j.title));
+ if(j.end){t.append(el('small','',j.text));for(const n of j.notes.slice(0,8))t.append(el('small','','• '+n));if(j.notes.length>8)t.append(el('small','',`and ${j.notes.length-8} more`))}
+ else if(j.state==='waiting')t.append(el('small','','Waiting for the job before it'));
+ else{const pr=el('progress');pr.max=j.total||j.all||1;const v=j.total?j.done:j.files;if(j.total||j.files)pr.value=v;pr.setAttribute('aria-label',j.title);const speed=j.secs>2?j.done/j.secs:0;t.append(pr,el('small','',j.state==='stopping'?'Stopping...':!j.total?'Counting files...':[`${Math.min(99,Math.floor(100*v/pr.max))}%`,`${j.files.toLocaleString()} of ${plural(j.all,'file')}`,speed?human(speed/2)+'/s':'',speed?time((j.total-j.done)/speed)+' left':''].filter(Boolean).join(' · ')));if(j.now)t.append(el('small','',j.now))}
+ return el('div','job'+(j.state==='failed'?' bad':j.state==='done'?' ok':''),t,j.end?btn('Close',()=>{hidden.add(j.id);show()}):j.state==='stopping'?null:btn('Cancel',()=>api('cancel',{id:j.id}).then(r=>{toast(r.text);poll()}).catch(fail)))}))}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){poll();refresh()}});
+{const w=$('#wall'),off=()=>w.remove();w.onerror=off;if(w.complete&&!w.naturalWidth)off()}
+(async()=>{await drives();if(!DR.length)return toast('No data drives are connected.',true);P.forEach(p=>{if(!DR.some(d=>d.name===p.drive)){p.drive=DR[Math.min(p.i,DR.length-1)].name;p.path=''}});for(const p of P)draw(p);await Promise.all(P.map(p=>open(p,p.drive,p.path)));poll()})();
+</script>
+</body>
+</html>

@@ -35,6 +35,8 @@ TASK, NOTIFY = os.environ.get("TASK", "/usr/local/sbin/regnas-control-task"), "/
 POWER = os.environ.get("POWER", "systemctl").split()   # tests put a harmless command here
 ADMIN = os.environ.get("ADMIN", "/usr/local/sbin/regnas-control-admin")
 RAID = os.environ.get("RAID", "/usr/local/sbin/regnas-raid")
+MANAGER = os.environ.get("MANAGER", "/usr/local/sbin/regnas-files")
+MANAGED, DRIVES = Path(os.environ.get("FILES_RUN", "/run/regnas-files")), os.environ.get("FILES_ROOT", "/srv")
 IDLE, LONGEST = 1800, 12 * 3600                        # seconds until a session ends
 KEEP = 30 * 86400                                      # the same with "keep me signed in on this device"
 FILES = {"/xterm.js": "text/javascript", "/addon-fit.js": "text/javascript", "/xterm.css": "text/css"}
@@ -270,6 +272,101 @@ def admin(command, data=None, timeout=65):
     if not d.pop("ok"):
         raise No(d["text"])
     return d
+
+
+# ---------- file manager ----------
+used = {"at": 0, "list": None}
+
+
+def used_folders():
+    """Folders on the data drives that apps and shared folders need: [path, who]. None when Docker gives no answer."""
+    if time.monotonic() - used["at"] < 60 and used["list"] is not None:
+        return used["list"]
+    ids = run("docker", "ps", "-aq")
+    r = run("docker", "inspect", "-f", "{{json .Name}} {{json .Mounts}}", *ids.stdout.split()) if ids.stdout.split() else ids
+    if ids.returncode or r.returncode:
+        return None
+    out = []
+    for line in r.stdout.splitlines():
+        name, mounts = line.split(" ", 1)
+        out += [[m["Source"].rstrip("/"), json.loads(name).lstrip("/")] for m in json.loads(mounts) or [] if str(m.get("Source", "")).startswith(DRIVES + "/")]
+    try:
+        out += [[p.strip().rstrip("/"), "a shared folder"] for p in re.findall(r"(?m)^\s*path\s*=\s*(.+)$", Path("/etc/samba/smb.conf").read_text(errors="replace")) if p.strip().startswith(DRIVES + "/")]
+    except OSError:
+        pass
+    used.update(at=time.monotonic(), list=out)
+    return out
+
+
+def closed_in(*more):
+    """The file manager runs as admin, sees the system as read-only and can only write on the data drives."""
+    me = pwd.getpwnam("admin")
+    return ["systemd-run", "--collect", "--quiet", f"--uid={me.pw_uid}", f"--gid={me.pw_gid}", "-p", "RuntimeDirectory=regnas-files", "-p", "RuntimeDirectoryMode=0750", "-p", "RuntimeDirectoryPreserve=yes", "-p", "ProtectSystem=strict", "-p", f"ReadWritePaths={DRIVES}",
+            "-p", "ProtectHome=yes", "-p", "PrivateTmp=yes", "-p", "PrivateNetwork=yes", "-p", "NoNewPrivileges=yes", *(x for k in ("FILES_ROOT", "FILES_RUN", "FILES_SPARE") if k in os.environ for x in ("-E", f"{k}={os.environ[k]}")), "-E", "FILES_APPS=" + json.dumps(used_folders()), *more]
+
+
+def file_jobs():
+    """Copy and move jobs, newest first. One whose program is gone was cut off, for example by a restart."""
+    out = [j for f in MANAGED.glob("[0-9]*.json") if (j := read_json(f, None))]
+    live = [j for j in out if not j["end"]]
+    if live:
+        state = run("systemctl", "is-active", *(f"regnas-files-{j['id']}.service" for j in live)).stdout.split()
+        for j, s in zip(live, state):
+            if s not in ("active", "activating", "deactivating") and time.time() - j["at"] > 5:
+                j = next((x for x in [read_json(MANAGED / f"{j['id']}.json", {})] if x.get("end")), None) or j
+                if not j["end"]:
+                    next(x for x in out if x["id"] == j["id"]).update(state="failed", end=j["at"], now="", text="It was cut off. Files that were finished are in the new place, the rest is where it was.")
+                else:
+                    next(x for x in out if x["id"] == j["id"]).update(j)
+            elif s == "deactivating" and not j["end"]:
+                j["state"] = "stopping"
+    return sorted(out, key=lambda j: int(j["id"]), reverse=True)
+
+
+def files_busy():
+    return any(not j["end"] for j in file_jobs())
+
+
+def manage(d):
+    op = d.get("op")
+    if op == "jobs":
+        return {"jobs": [{k: v for k, v in j.items() if k != "want"} for j in file_jobs()[:12]]}
+    if op == "cancel":
+        j = next((j for j in file_jobs() if j["id"] == d.get("id") and not j["end"]), None)
+        if not j:
+            raise No("That job is already finished.")
+        run("systemctl", "stop", "--no-block", f"regnas-files-{j['id']}.service")
+        return {"text": "Stopping after the part that is being written now"}
+    if op == "start" and any(t["end"] is None and t["kind"] == "raid" for t in tasks):
+        raise No("The RAID page is working on the drives. Wait until it is finished.")
+    try:
+        r = subprocess.run([*closed_in("--pipe", "--wait", "-p", "RuntimeMaxSec=60"), MANAGER, "call"], input=json.dumps(d), capture_output=True, text=True, errors="replace", timeout=65)
+        a = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        print("files", op, "failed:", type(e).__name__, flush=True)
+        raise No("The file manager gave no answer. Try again.")
+    if not a.pop("ok"):
+        raise No(a["text"])
+    if op == "start":
+        r = run(*closed_in("--unit", f"regnas-files-{a['id']}", "-p", "Nice=5", "-p", "IOSchedulingClass=best-effort", "-p", "IOSchedulingPriority=6", "-p", "TimeoutStopSec=300"), MANAGER, "run", a["id"])
+        if r.returncode:
+            raise No("The job could not be started: " + r.stderr.strip()[-200:])
+    return a
+
+
+def files_tell():
+    """One message on the phone when a job that took more than a minute is finished, or when one failed."""
+    told = read_json(VAR / "files-told.json", None)
+    ended = [j for j in file_jobs() if j["end"]]
+    if told is None:
+        told = [j["id"] for j in ended]
+    new = [j for j in ended if j["id"] not in told]
+    for j in new:
+        if j["state"] == "failed" or (j["state"] == "done" and j.get("secs", 0) > 60):
+            bad = j["state"] == "failed"
+            run(NOTIFY, "drives", "high" if bad else "default", "warning" if bad else "white_check_mark", socket.gethostname() + ": File Manager " + ("finished with a problem" if bad else "is done"), j["title"] + "\n" + j["text"])
+    if new or not (VAR / "files-told.json").exists():
+        write_json(VAR / "files-told.json", ([j["id"] for j in new] + told)[:60])
 
 
 # ---------- terminal ----------
@@ -528,6 +625,8 @@ def act(d):
         start_task("system", "Checking for updates" if what == "check" else "Installing system updates", "", what)
         return "Started"
     if what in ("reboot", "poweroff"):
+        if files_busy():
+            raise No("The File Manager is still copying or moving files. Wait until it is finished, or cancel it there.")
         if any(t["end"] is None for t in tasks) or dpkg_busy():
             raise No("Updates or another job are still running. Wait until they are finished.")
         if job_running("regnas-backup", "apt-daily-upgrade"):
@@ -542,6 +641,8 @@ def act(d):
             write_json(VAR / "alerts.json", {"off": sorted(set(off)), "quiet": {"on": bool(q.get("on")), "from": q["from"], "to": q["to"], "urgent": bool(q.get("urgent"))}})
         return "Saved"
     if what in ERASE:
+        if files_busy():
+            raise No("The File Manager is still copying or moving files. Wait until it is finished, or cancel it there.")
         given = {k: v for k, v in d.items() if k not in ("action", "password")}
         r = given.get("uuid") and next((r["name"] for r in admin("raid")["arrays"] if r["uuid"] == given["uuid"]), None)
         title = {"raid-build": f"Setting up {str(given.get('name'))[:16]}", "raid-replace": f"Adding a drive to {r}", "raid-remove": f"Removing {r}"}[what]
@@ -656,6 +757,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/terminal":
             nonce = secrets.token_urlsafe(16)
             return self.send(200, (HOME / "control/terminal.html").read_bytes().replace(b"__NONCE__", nonce.encode()), "text/html; charset=utf-8", nonce=nonce, loose=True)
+        if u.path == "/files":
+            nonce = secrets.token_urlsafe(16)
+            return self.send(200, (HOME / "control/files.html").read_bytes().replace(b"__NONCE__", nonce.encode()), "text/html; charset=utf-8", nonce=nonce)
         if u.path in FILES:
             return self.send(200, (HOME / "control" / u.path[1:]).read_bytes(), FILES[u.path] + "; charset=utf-8")
         if u.path not in ("/api/state", "/api/log", "/api/info", "/api/terminal"):
@@ -702,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self):
         size = self.headers.get("Content-Length", "")
-        if not size.isdecimal() or int(size) > 4000 or self.headers.get("Transfer-Encoding"):
+        if not size.isdecimal() or int(size) > (600000 if self.path == "/api/files" else 4000) or self.headers.get("Transfer-Encoding"):
             self.close_connection = True
             return self.send(413, {"text": "Too much text"})
         raw = self.rfile.read(int(size))
@@ -727,6 +831,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.password(ip, d)
         if starting_password():
             return self.send(403, {"text": "Choose your own password first.", "change": True})
+        if self.path == "/api/files":
+            a = manage(d)
+            if d.get("op") in ("new", "rename", "trash", "restore", "start", "cancel"):
+                print(f"{self.who()}: files {d['op']} {a.get('text', '')}", flush=True)
+            return self.send(200, a)
         if self.path != "/api/do":
             return self.send(404, {"text": "Not found"})
         if d.get("action") in ERASE:
@@ -899,6 +1008,7 @@ def housekeeping(ctx):
         n += 1
         try:
             run(NOTIFY, "--flush", timeout=60)
+            files_tell()
             if stopped():
                 apps({})  # notices when one was started again somewhere else
             if n % 20 == 0:

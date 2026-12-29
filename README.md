@@ -9,7 +9,8 @@ Turns a fresh Ubuntu or Debian server into a NAS you run from your browser. By *
 - 🏠 **Home screen** with your apps, storage, live usage and an internet speed test
 - 🎛️ **Control Panel**: shared folders, users, network, security, alerts, updates, backups, power and a terminal
 - 🗄️ **RAID page** with a picture of your drives: mirror, parity, joined, or one drive by itself
-- 📁 **Files**, a file manager in your browser, and shared folders for Windows, Mac and Linux
+- 🚚 **File Manager** with two sides, to copy and move between drives. It checks every copy before it deletes the original, and has a trash
+- 📁 **Files**, to open, upload and share files in your browser, and shared folders for Windows, Mac and Linux
 - 🛍️ **App Store** with more than 600 apps. Nothing extra is installed until you pick it
 - 🔔 **Alerts on your phone**, 🐳 **Portainer**, and a check for app updates
 
@@ -57,6 +58,7 @@ Run `install.sh` again to update. Your files, apps, drives and password stay.
 
 - RAID is not a backup. Keep a second copy of files you can't lose on another drive or computer.
 - The settings backup is saved on Storage. It does not contain your own files.
+- The File Manager is in the Control Panel. Its trash keeps using space until you empty it.
 - Until you set up a drive, Storage is a folder on the system drive.
 - The speed test uses up to 190 MB each time. It runs every hour while the home screen is open and every 12 hours otherwise. Change `speed_minutes` in `/opt/stacks/home/apps.json`.
 - Alerts are sent through ntfy on your own server. For fast delivery on iPhone, ntfy.sh gets a message number and a scrambled topic name, never the text.
