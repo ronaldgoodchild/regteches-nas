@@ -331,7 +331,8 @@ def rules():
 
 
 def ports():
-    names = {22: "SSH", 139: "Shared folders, old way", 445: "Shared folders", 9090: "Settings (Cockpit)", 9444: "Control Panel"}
+    names = {22: "SSH", 139: "Shared folders, old way", 445: "Shared folders", 9090: "Settings (Cockpit)", 9444: "Control Panel", 80: "Home screen", 443: "Home screen", 9445: "The sign-in for the apps"}
+    free = parsed(subprocess.CompletedProcess("", 0, cat(GATE), ""), {}).get("open", [])
     for x in run("docker", "ps", "--format", "{{.Names}}\t{{.Ports}}").stdout.splitlines():
         n, p = x.split("\t")
         for port in re.findall(r":(\d+)->", p):
@@ -346,7 +347,7 @@ def ports():
         n = names.get(port, "Unknown")
         docker = isinstance(n, tuple)
         who = {w for p, w in rs if p == port}
-        seen[port] = {"port": port, "name": n[1] if docker else n, "app": docker, "who": "any" if docker or not active or "Anywhere" in who else "home" if who else "blocked"}
+        seen[port] = {"port": port, "name": n[1] if docker else n, "app": docker, "can": docker and n[1] not in CLOSED | {"ntfy"}, "who": ("home" if port in free else "gate") if docker else "any" if not active or "Anywhere" in who else "home" if who else "blocked"}
     return sorted(seen.values(), key=lambda p: p["port"])
 
 
@@ -424,7 +425,8 @@ def ssh_home(d):
 def firewall_on(_):
     if not any(p == 22 for p, _ in rules()[1]):
         must("ufw", "allow", "22/tcp", "comment", "SSH")  # never lock the owner out
-    home_rule("add", "9444", "Control Panel")
+    for port, name in (("9444", "Control Panel"), ("80", "Home screen"), ("443", "Home screen"), ("9445", "Apps")):
+        home_rule("add", port, name)
     must("ufw", "--force", "enable")
     run("systemctl", "enable", "--now", "ufw")
     return {"text": "The firewall is on"}
@@ -602,74 +604,39 @@ def usb_eject(d):
     return {"text": "You can unplug it now"}
 
 
-# ---------- secure addresses ----------
-TRUSTED = Path("/var/lib/regnas-home/trusted-host.json")  # read by the home screen
-OWN_HTTPS = {9443, 9444}  # Portainer and this panel use the certificate themselves
+# ---------- the gate ----------
+OPEN, GATE, TRUSTED = Path("/etc/regnas-control/open-apps.json"), Path("/var/lib/regnas-home/gate.json"), Path("/var/lib/regnas-home/trusted-host.json")
+CLOSED = {"home", "gate", "portainer", "wud", "files"}   # these control the server or its files: never without the sign-in
 
 
-def page(port, scheme="http"):
-    """The answer of a web page on this server: (status, headers), or (0, "") without one."""
-    r = run("curl", "-sk", "-m", "6", "-D", "-", "-o", "/dev/null", f"{scheme}://127.0.0.1:{port}/")
-    m = re.match(r"HTTP/\S+ (\d+)", r.stdout)
-    return (int(m[1]), r.stdout.lower()) if m and not r.returncode else (0, "")
+def app_open(d):
+    """Lets phone and TV programs reach one app without the sign-in, from home networks and Tailscale only."""
+    name, on = str(d.get("name", "")), bool(d.get("on"))
+    if name in CLOSED | {"ntfy"} or name not in run("docker", "ps", "-a", "--format", "{{.Names}}").stdout.split():
+        raise No("That can't be changed for this app.")
+    old = parsed(subprocess.CompletedProcess("", 0, cat(OPEN), ""), [])
+    now = sorted(set(old) - {name} | ({name} if on else set()))
+    tmp = OPEN.with_name("open-apps.new")
+    tmp.write_text(json.dumps(now))
+    tmp.replace(OPEN)
+    must("/usr/local/sbin/regnas-gate")
+    return {"text": f"{name} is open at home without the sign-in" if on else f"{name} is behind the sign-in"}
 
 
-def addresses(_):
-    """An https address for the home screen and every app with a web page, for the owner's Tailscale devices only (never
-    "funnel", which is the whole internet). Some apps, like Thunderbird, only work on a trusted https page. An app keeps
-    its address while it is stopped and loses it when it is removed."""
-    name = (parsed(run("tailscale", "status", "--json"), {}).get("CertDomains") or [""])[0]
-    if not name:
-        return {"text": "", "waiting": False}
+def old_addresses():
+    """Earlier versions gave every app its own Tailscale address, which goes around the gate. Takes only those away."""
+    before = parsed(subprocess.CompletedProcess("", 0, cat(TRUSTED), ""), {})
+    if not before.get("name"):
+        return
     r = run("tailscale", "serve", "status", "--json")
     if r.returncode:
-        raise No("Tailscale gave no answer.")
-    live = {}  # https port: port of the app
+        return  # tried again the next time
+    mine = {443: 80, **{int(s): int(p) for p, s in before.get("ports", {}).items()}}
     for host, w in ((parsed(r, {}) or {}).get("Web") or {}).items():
-        m = re.fullmatch(r"http://127\.0\.0\.1:(\d+)", w.get("Handlers", {}).get("/", {}).get("Proxy", ""))
-        if host.startswith(name + ":"):
-            live[int(host.rsplit(":", 1)[1])] = int(m[1]) if m else 0
-    ids = run("docker", "ps", "-aq")
-    shown = run("docker", "inspect", "-f", "{{json .HostConfig.PortBindings}}", *ids.stdout.split()) if ids.stdout.split() else ids
-    if ids.returncode or shown.returncode:
-        raise No("Docker gave no answer.")  # never take addresses away on a guess
-    apps = {80} | {int(b["HostPort"]) for x in shown.stdout.splitlines() for k, v in (json.loads(x) or {}).items() if k.endswith("/tcp") for b in v or [] if b.get("HostPort")}
-    config = parsed(subprocess.CompletedProcess("", 0, cat(Path("/opt/stacks/home/apps.json")), ""), {})
-    fixed = {80: 443, **{int(k): v for k, v in config.get("secure_ports", {}).items()}}
-    before = parsed(subprocess.CompletedProcess("", 0, cat(TRUSTED), ""), {})
-    mine = {int(v): int(k) for k, v in before.get("ports", {}).items()}
-    for secure, port in mine.items():
-        if port not in apps and live.get(secure) == port:
+        secure = int(host.rsplit(":", 1)[1])
+        if host.startswith(before["name"] + ":") and secure in mine and w.get("Handlers", {}).get("/", {}).get("Proxy") == f"http://127.0.0.1:{mine[secure]}":
             must("tailscale", "serve", f"--https={secure}", "off")
-            live.pop(secure)
-    ready, new, waiting = {}, [], False
-    for port in sorted(apps - OWN_HTTPS):
-        secure = next((s for s, p in live.items() if p == port), None)
-        if secure is None:
-            code, head = page(port)
-            if not code or code == 400 or code in (502, 503, 504):
-                waiting |= not page(port, "https")[0]  # its own https, or still starting
-                continue
-            if "strict-transport-security" in head:
-                # browsers would then refuse every plain http app on this name, for as long as a year
-                print(f"port {port} asks for https on the whole name, so it gets no secure address", file=sys.stderr)
-                continue
-            free = [s for s in ([fixed[port]] if port in fixed else [port + 20000, port - 20000, port + 10000]) if 1024 < s < 65536 or s == 443]
-            secure = next((s for s in free if s not in live and s not in apps), None)
-            if secure is None:
-                continue
-            must("tailscale", "serve", "--bg", f"--https={secure}", f"http://127.0.0.1:{port}")
-            live[secure] = port
-            new.append(str(port))
-        if port != 80:
-            ready[str(port)] = secure
-    now = {"name": name, "ports": ready}
-    if before != now:
-        tmp = TRUSTED.with_name(TRUSTED.name + ".new")
-        tmp.write_text(json.dumps(now))
-        tmp.chmod(0o644)
-        tmp.replace(TRUSTED)
-    return {"text": "Secure address for port " + ", ".join(new) if new else "", "waiting": waiting}
+    TRUSTED.unlink()
 
 
 # ---------- the trusted certificate for the other apps ----------
@@ -703,7 +670,7 @@ def certificate(_):
             if run("docker", "inspect", "-f", "{{.State.Running}}", "portainer").stdout.strip() == "true":
                 must("docker", "restart", "portainer")
             done.append("Portainer")
-    addresses(_)
+    old_addresses()
     return {"text": "New certificate for " + " and ".join(done) if done else "", "name": name}
 
 
@@ -716,7 +683,7 @@ def password_all(d):
         raise No("The password could not be changed. See the regnas-control log.")
 
 
-COMMANDS = {"password-all": password_all, "addresses": addresses, "certificate": certificate, "smb": smb, "users": users, "user-add": user_add, "user-password": user_password, "user-access": user_access, "user-remove": user_remove, "network": network, "net-test": net_test, "center": center, "region": region,
+COMMANDS = {"password-all": password_all, "app-open": app_open, "certificate": certificate, "smb": smb, "users": users, "user-add": user_add, "user-password": user_password, "user-access": user_access, "user-remove": user_remove, "network": network, "net-test": net_test, "center": center, "region": region,
             "timezone": timezone, "ntp": ntp, "devices": devices, "usb-open": usb_open, "usb-eject": usb_eject,
             "shares": shares, "share-add": share_add, "share-readonly": share_readonly, "share-remove": share_remove, "share-password": share_password, "security": security, "ssh-password": ssh_password, "ssh-home": ssh_home,
             "firewall-on": firewall_on, "remote": remote, "tailscale": tailscale}

@@ -20,8 +20,13 @@ services:
       SERVER_IP: host.docker.internal
     extra_hosts: ["host.docker.internal:host-gateway"]
     ports:
-      - "80:8080"
+      - "127.0.0.1:8480:8080"   # only the gate reaches it, after the sign-in
+    networks: [default, store]
     volumes:
       - .:/app:ro
       - /var/lib/regnas-home:/state:ro
       - /var/lib/regnas-install/queue:/queue   # install requests only, the installer checks them
+networks:
+  store:
+    name: regnas-store
+    external: true

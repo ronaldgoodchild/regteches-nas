@@ -1,0 +1,76 @@
+# REGTeches NAS - nobody gets past here without signing in (Ronald Goodchild)
+# regnas-gate (the firewall part) sends every visit to an app's port to :9445. Before anything is passed on, the
+# Control Panel (127.0.0.1:9446) is asked whether this visitor is signed in, and which app the port belongs to.
+{
+	admin off
+	auto_https off
+	persist_config off
+	default_sni regnas.internal
+	fallback_sni regnas.internal
+	servers {
+		protocols h1 h2
+		max_header_size 64KB
+		timeouts {
+			read_header 15s
+			idle 5m
+		}
+	}
+	servers :9445 {
+		protocols h1 h2
+		max_header_size 64KB
+		timeouts {
+			read_header 15s
+			idle 5m
+		}
+		listener_wrappers {
+			http_redirect
+			tls
+		}
+	}
+}
+
+(door) {
+	tls {
+		load /certs
+	}
+	route {
+		request_header -X-Regnas-*
+		forward_auth 127.0.0.1:9446 {
+			uri /check
+			header_up X-Regnas-Door {args[0]}
+			copy_headers X-Regnas-Port X-Regnas-Tls
+		}
+		@tls header X-Regnas-Tls 1
+		reverse_proxy @tls 127.0.0.1:{http.request.header.X-Regnas-Port} {
+			import clean
+			transport http {
+				tls_insecure_skip_verify
+			}
+		}
+		reverse_proxy 127.0.0.1:{http.request.header.X-Regnas-Port} {
+			import clean
+		}
+	}
+}
+
+# An app never sees the sign-in of this server, and can't set or replace it.
+(clean) {
+	header_up Host {http.request.hostport}
+	header_up Cookie "__Host-regnas=[^;]*(; *)?" ""
+	header_up -X-Regnas-*
+	header_down Set-Cookie "(?i)^\s*__Host-regnas" "blocked"
+	header_down -Strict-Transport-Security
+	header_down -Clear-Site-Data
+}
+
+http://:80 {
+	redir https://{host}{uri} 302
+}
+
+https://:443 {
+	import door home
+}
+
+https://:9445 {
+	import door app
+}

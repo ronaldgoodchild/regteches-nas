@@ -1,0 +1,10 @@
+[Unit]
+Description=REGTeches NAS - closes the ports of the apps before Docker starts
+After=nftables.service ufw.service local-fs.target
+Before=docker.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/regnas-gate --boot
+[Install]
+WantedBy=multi-user.target

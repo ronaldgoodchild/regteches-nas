@@ -6,6 +6,7 @@ Turns a fresh Ubuntu or Debian server into a NAS you run from your browser. By *
 
 ## What you get
 
+- 🔐 **One sign-in** in front of the home screen, the App Store, the Control Panel and every app
 - 🏠 **Home screen** with your apps, storage, live usage and an internet speed test
 - 🎛️ **Control Panel**: shared folders, users, network, security, alerts, updates, backups, power and a terminal
 - 🗄️ **RAID page** with a picture of your drives: mirror, parity, joined, or one drive by itself
@@ -22,7 +23,7 @@ Turns a fresh Ubuntu or Debian server into a NAS you run from your browser. By *
 
 - A **fresh** server (or virtual machine) with **Ubuntu 24.04 or newer**, or **Debian 12 or newer**, with an Intel or AMD processor
 - 2 GB of memory (4 GB is better) and 10 GB of free space on the system drive
-- A home network behind a router. **Don't put this on a server with a public internet address**: the home screen has no sign-in, and anyone who can open it can install apps. The installer refuses to run there
+- A home network behind a router. **Don't put this on a server with a public internet address**, and don't open its ports in your router. It is not made for that yet, and the installer refuses to run there. Use Tailscale to reach it from outside (Control Panel, External Access)
 
 ## Install
 
@@ -39,9 +40,9 @@ It asks for a starting password and your time zone, then works by itself for a f
 
 ## First steps
 
-1. Open `http://your-server-address` in your browser.
-2. Open the **Control Panel** and sign in. The user name is always **admin**. Your browser warns about the certificate because the server made it itself: choose Advanced, Continue.
-3. **Choose your own password.** Nothing else in the panel works until you do. It becomes the password for everything: the panel, shared folders, Files, Portainer, Docker Updates, Settings and SSH.
+1. Open `your-server-address` in your browser. It warns about the certificate because the server made it itself: choose Advanced, Continue. Some browsers ask that once for every app.
+2. Sign in. The user name is always **admin**.
+3. **Choose your own password.** Nothing else works until you do. It becomes the password for everything: the panel, shared folders, Files, Portainer, Docker Updates, Settings and SSH.
 4. Open **RAID & Drives** and set up your drives. Keep the name **Storage** to make it your main storage: files you already have in Storage move along.
 5. On a Windows PC, type `\\your-server-address\Storage` in File Explorer.
 
@@ -60,6 +61,8 @@ Run `install.sh` again to update. Your files, apps, drives and password stay.
 
 ## Good to know
 
+- **Every app is behind the sign-in**, also at home. A phone or TV program that talks to an app (Jellyfin on a TV, for example) can't get past it. Open that one app in the Control Panel under Security, Open doors: devices on your home network and your Tailscale then reach it with only the app's own password. Portainer, Files and Docker Updates ask for the password once more.
+- **Updating from a version without the sign-in**: apps you installed earlier are behind it afterwards. Alerts on your phone need the user name and password from Control Panel, Notification.
 - RAID is not a backup. Keep a second copy of files you can't lose on another drive or computer.
 - The settings backup is saved on Storage. It does not contain your own files.
 - The File Manager is in the Control Panel. Its trash keeps using space until you empty it.

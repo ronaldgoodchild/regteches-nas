@@ -6,7 +6,6 @@ temperature numbers, and whether each app in apps.json answers. Installing is do
 the server (regnas-installer); this page only leaves it a request. Standard library only.
 """
 import http.client
-import ipaddress
 import json
 import mimetypes
 import os
@@ -26,7 +25,7 @@ BASE = Path(__file__).resolve().parent
 STATIC = (BASE / "static").resolve()
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
 QUEUE = Path(os.environ.get("QUEUE_DIR", "/queue"))
-OWN = {"home", "files", "portainer", "ntfy", "wud"}
+OWN = {"home", "gate", "files", "portainer", "ntfy", "wud"}
 OWNER_IDS, ZONE = os.environ.get("OWNER_IDS", "1000:1000"), os.environ.get("TZ", "UTC")  # apps run as the admin account
 SERVER_IP = os.environ.get("SERVER_IP", "127.0.0.1")
 state = {"cpu": 0.0, "status": {}, "store": {}, "speed": {}}
@@ -341,10 +340,10 @@ def stats():
     keys = ("name", "online", "temp", "total", "used", "free", "starter")
     drives = [{k: d.get(k) for k in keys} for d in h.get("drives", [])] or [{"name": "System drive", "online": True, "temp": None, **usage(BASE)}]
     return {
-        "cpu": state["cpu"], "cpu_temp": temperature(), "first": any(p["key"] == "password" for p in h.get("problems", [])), "cores": os.cpu_count(),
+        "cpu": state["cpu"], "cpu_temp": temperature(), "cores": os.cpu_count(),
         "mem_total": mem["MemTotal"], "mem_used": mem["MemTotal"] - mem["MemAvailable"],
         "uptime": float(Path("/proc/uptime").read_text().split()[0]),
-        "drives": drives, "status": state["status"], "store": state["store"], "installs": installs(), "saved": read_state("saved.json", []), "speed": state["speed"], "health": health_count(), "secure_ports": read_state("trusted-host.json", {}).get("ports", {}),
+        "drives": drives, "status": state["status"], "store": state["store"], "installs": installs(), "saved": read_state("saved.json", []), "speed": state["speed"], "health": health_count(), "open": read_state("gate.json", {}).get("open", []),
     }
 
 
@@ -372,7 +371,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/stats?visible":
                 viewed = time.time()
             if path in ("/api/stats", "/api/config"):
-                data = stats() if path == "/api/stats" else {**load_config(), "host": hostname(), "wallpaper": (STATIC / "wallpaper.jpg").is_file(), "trusted": read_state("trusted-host.json", {}).get("name", ""), "secure_ports": read_state("trusted-host.json", {}).get("ports", {})}
+                data = stats() if path == "/api/stats" else {**load_config(), "host": hostname(), "wallpaper": (STATIC / "wallpaper.jpg").is_file(), "open": read_state("gate.json", {}).get("open", [])}
                 return self.send(200, json.dumps(data).encode(), "application/json")
             if path == "/api/health":
                 return self.send(200, json.dumps(health()).encode(), "application/json")
@@ -396,20 +395,9 @@ class Handler(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def own_page(self):
-        """True only for requests made by this page itself, so other web sites can't start an install."""
-        host = self.headers.get("Host", "")
-        name = (urlparse("//" + host).hostname or "").lower()
-        trusted = read_state("trusted-host.json", {}).get("name", "")  # the https address that Tailscale passes on to here
-        origins = {"http://" + host}
-        if trusted and name == trusted:
-            origins.add("https://" + host)
-        else:
-            try:
-                ipaddress.ip_address(name)
-            except ValueError:
-                if name not in {hostname() + x for x in ("", ".lan", ".local", ".home")} or not hostname():
-                    return False
-        return self.headers.get("Origin", "") in origins and self.headers.get("X-RegNAS") == "install" \
+        """True only for requests made by this page itself, so other web sites can't start an install. Who may open the
+        page at all is decided before it gets here: only the gate can reach this port, after the sign-in."""
+        return self.headers.get("Origin", "") == "https://" + self.headers.get("Host", "") and self.headers.get("X-RegNAS") == "install" \
             and self.headers.get("Content-Type", "").split(";")[0] == "application/json"
 
     def do_POST(self):

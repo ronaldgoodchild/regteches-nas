@@ -31,11 +31,12 @@ case $ID in ubuntu) ((V>=24)) || stop "Ubuntu 24.04 or newer is needed. This is 
 [ "$(dpkg --print-architecture)" = amd64 ] || say "${Y}⚠️  This was only tested on Intel and AMD processors. Some apps in the store won't run on yours.${N}"
 IP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 [ -n "$IP" ] || stop "This server has no internet connection."
-[[ $IP =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.) ]] || stop "This server has a public internet address ($IP). The home screen is made for a home network behind a router and has no password, so it is not installed here."
+[[ $IP =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.) ]] || stop "This server has a public internet address ($IP). This is made for a home network behind a router, so it is not installed here."
 NEW=1; [ -f /etc/regnas-control/password.json ] && NEW=
 if [ -n "$NEW" ]; then
   (($(df -B1 --output=avail / | tail -1) > 10000000000)) || stop "The system drive needs at least 10 GB of free space."
-  for p in 80 3000 8085 8090 9443 9444; do [ -z "$(ss -Hltn "sport = :$p")" ] || stop "Something already uses port $p. This needs a fresh server."; done
+  # an earlier try that stopped halfway holds some of these ports itself
+  [ -f /etc/systemd/system/regnas-control.service ] || for p in 80 443 3000 8085 8090 8480 9443 9444 9445 9446; do [ -z "$(ss -Hltn "sport = :$p")" ] || stop "Something already uses port $p. This needs a fresh server."; done
 fi
 
 # ---------- questions, all at the start ----------
@@ -79,7 +80,7 @@ apt(){ apt-get -q -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confd
 step "📦 Installing the system parts"
 systemctl mask --runtime --now smbd.service >/dev/null 2>&1   # not before its settings are there
 try apt update || stop "The package lists could not be downloaded. See $LOG."
-must try apt install --no-install-recommends ca-certificates curl openssl sudo samba mdadm smartmontools rsync zstd git ufw python3-yaml python3 iproute2 iputils-ping fdisk parted e2fsprogs pciutils usbutils unattended-upgrades avahi-daemon kmod cockpit-ws cockpit-bridge cockpit-system cockpit-storaged cockpit-packagekit
+must try apt install --no-install-recommends ca-certificates curl openssl sudo samba mdadm smartmontools rsync zstd git ufw nftables python3-yaml python3 iproute2 iputils-ping fdisk parted e2fsprogs pciutils usbutils unattended-upgrades avahi-daemon kmod cockpit-ws cockpit-bridge cockpit-system cockpit-storaged cockpit-packagekit
 systemctl unmask --runtime smbd.service
 [ "$(timedatectl show -p CanNTP --value)" = yes ] || apt install --no-install-recommends systemd-timesyncd
 timedatectl set-ntp true
@@ -115,22 +116,32 @@ step "🛠️  Installing the home screen and the Control Panel"
 must install -m 755 "$SRC"/sbin/regnas-* /usr/local/sbin/
 must install -m 644 "$SRC"/systemd/regnas-* /etc/systemd/system/
 install -d /etc/systemd/system/docker.service.d
-printf '# start the apps after the data drives are open\n[Unit]\nWants=regnas-mounts.service\nAfter=regnas-mounts.service\n' > /etc/systemd/system/docker.service.d/regnas.conf
+printf '# start the apps after the data drives are open and the rules that close their ports are there\n[Unit]\nWants=regnas-mounts.service\nAfter=regnas-mounts.service regnas-gate.service\nRequires=regnas-gate.service\n' > /etc/systemd/system/docker.service.d/regnas.conf
 if [ ! -f /etc/docker/daemon.json ]; then
   POOL=10.200.0.0/16; [[ $IP = 10.* ]] && POOL=172.28.0.0/16
   printf '{\n  "log-driver": "json-file",\n  "log-opts": { "max-size": "10m", "max-file": "3" },\n  "default-address-pools": [ { "base": "%s", "size": 24 } ]\n}\n' $POOL > /etc/docker/daemon.json; RED=1
 fi
-systemctl daemon-reload; [ -n "${RED:-}" ] && must systemctl restart docker
+systemctl daemon-reload; must systemctl enable --now regnas-gate; [ -n "${RED:-}" ] && must systemctl restart docker
+docker network inspect regnas-store || must docker network create regnas-store   # Portainer gets the app list from the home screen here
 [ -f /etc/regnas-control/topic ] || python3 -c 'import secrets; a="abcdefghjkmnpqrstuvwxyz23456789"; print("nas-"+"".join(secrets.choice(a) for _ in range(10)))' > /etc/regnas-control/topic
 TOPIC=$(cat /etc/regnas-control/topic) S=/opt/stacks
 [ -n "$NEW" ] || TZNOW=$(timedatectl show -p Timezone --value)
 fill(){ sed -i "s|__UID__|$U|g; s|__GID__|$GID|g; s|__TZ__|$TZNOW|g; s|__TOPIC__|$TOPIC|g" "$@"; }
 install -d -m 755 $S $S/home; [ -f $S/home/apps.json ] && cp -p $S/home/apps.json /run/regnas-apps.json
 must cp -r "$SRC/home/." "$S/home/"; rm -rf $S/home/control; must cp -r "$SRC/control" "$S/home/control"; fill $S/home/compose.yaml $S/home/apps.json
-[ -f /run/regnas-apps.json ] && mv /run/regnas-apps.json $S/home/apps.json
-for a in files ntfy portainer wud; do [ -f "$S/$a/compose.yaml" ] || { install -d -m 755 "$S/$a"; must cp -r "$SRC/stacks/$a/." "$S/$a/"; fill "$S/$a/compose.yaml"; }; done
+[ -f /run/regnas-apps.json ] && mv /run/regnas-apps.json $S/home/apps.json && python3 - $S/home/apps.json <<'P'
+import json, sys
+f = sys.argv[1]; d = json.load(open(f))   # the alerts have a sign-in of their own now, so the icon opens the page that explains it
+for a in d["apps"]:
+    if a["url"].startswith("http://{host}:8090/"): a.update(url="https://{host}:9444/#alerts", always=True)
+for k in ("secure_ports", "direct_ports"): d.pop(k, None)
+open(f, "w").write(json.dumps(d, indent=2, ensure_ascii=False))
+P
+grep -q host.docker.internal/templates.json $S/portainer/compose.yaml 2>/dev/null && rm $S/portainer/compose.yaml   # from before the sign-in
+for a in files gate ntfy portainer wud; do [ -f "$S/$a/compose.yaml" ] || { install -d -m 755 "$S/$a"; must cp -r "$SRC/stacks/$a/." "$S/$a/"; fill "$S/$a/compose.yaml"; }; done
 [ -n "$NEW" ] && printf "WUD_AUTH_ADMIN_USER=admin\nWUD_AUTH_ADMIN_HASH='x'\n" > $S/wud/.env && chmod 600 $S/wud/.env
-[ -f $S/ntfy/.env ] || echo "NTFY_BASE_URL=http://$IP:8090" > $S/ntfy/.env
+[ -f $S/ntfy/.env ] || touch $S/ntfy/.env
+cp "$SRC/stacks/gate/Caddyfile" $S/gate/Caddyfile
 chown -R "$U:$GID" $S/files/data; chmod -R a+rX $S/home
 
 step "📁 Setting up the shared folders and the firewall"
@@ -165,22 +176,26 @@ if ! grep -q "REGTeches NAS" /etc/samba/smb.conf 2>/dev/null; then
 C
 fi
 must testparm -s; systemctl disable --now nmbd samba-ad-dc winbind 2>/dev/null; must systemctl enable smbd; must systemctl restart smbd
+home_open(){ local r net; for r in "$@"; do for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fe80::/10 fc00::/7; do ufw allow from $net to any port "${r%% *}" proto tcp comment "${r#* }"; done; done; }
 if [ -n "$NEW" ]; then
   ufw status | grep -qE '^22(/tcp)?[ ]' || must ufw allow 22/tcp comment SSH
-  for r in "445 Shared folders" "9090 Settings" "9444 Control Panel"; do for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fe80::/10 fc00::/7; do ufw allow from $net to any port "${r%% *}" proto tcp comment "${r#* }"; done; done
+  home_open "445 Shared folders" "9090 Settings" "9444 Control Panel"
   ufw allow in on tailscale0 comment "Tailscale"
 fi
+home_open "80 Home screen" "443 Home screen" "9445 Apps"
 must ufw --force enable; systemctl enable --now ufw
 
 step "⬇️  Downloading the apps"
-P=(); for a in home files ntfy portainer wud; do (try docker compose --project-directory $S/$a --progress plain pull) & P+=($!); done
+P=(); for a in home gate files ntfy portainer wud; do (try docker compose --project-directory $S/$a --progress plain pull) & P+=($!); done
 for p in "${P[@]}"; do wait "$p" || stop "Not every app could be downloaded. Check the internet connection and run this again."; done
 
 step "🚀 Starting everything"
 must systemctl enable --now regnas-containers regnas-installer regnas-control regnas-health regnas-backup.timer regnas-address.timer
 [ -n "$NEW" ] || systemctl restart regnas-containers regnas-installer regnas-control regnas-health
-for a in home files ntfy portainer; do must docker compose --project-directory $S/$a --progress plain up -d; done
-docker restart home
+for i in $(seq 30); do [ -s /etc/regnas-control/gate/own.pem ] && break; sleep 1; done
+regnas-address --start || stop "The password for the alerts could not be set. See $LOG."
+for a in home gate files ntfy portainer; do must docker compose --project-directory $S/$a --progress plain up -d; done
+docker restart home gate; regnas-gate
 if [ -n "$NEW" ]; then
   OUT=$(printf %s "$PW" | python3 -c 'import json,sys; print(json.dumps({"new": sys.stdin.read()}))' | regnas-password --start); echo "$OUT"
   grep -q '"ok": true' <<<"$OUT" || stop "The starting password could not be set. See $LOG."
@@ -200,7 +215,9 @@ step "🩺 Checking"
 bad=
 check(){ local n=$1 i; shift; for i in $(seq 30); do "$@" >/dev/null 2>&1 && { say "   ✅ $n"; return; }; sleep 2; done; say "   ${R}❌ $n${N}"; bad=1; }
 web(){ curl -fsk -m 5 -o /dev/null "$1"; }
-check "Home screen" web http://127.0.0.1/api/stats
+check "Home screen" web http://127.0.0.1:8480/api/stats
+shut(){ [ "$(curl -sk -m 5 -o /dev/null -w "%{http_code}" https://127.0.0.1/api/stats)" = 401 ] && grep -q 8085 <<<"$(nft list set inet regnas apps)"; }
+check "Sign-in for the home screen and the apps" shut
 check "Control Panel" web https://127.0.0.1:9444/
 check "Files" web http://127.0.0.1:8085/
 check "Alerts" web http://127.0.0.1:8090/v1/health

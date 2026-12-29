@@ -88,7 +88,6 @@ th.n,td.n{text-align:right}td.dim{color:var(--dim)}
 @media(max-width:760px){#apps{grid-template-columns:repeat(4,1fr);gap:22px 8px}.w{width:min(330px,100%)}#dock{gap:7px;padding:8px;border-radius:21px}#dock>*{width:47px;height:47px}#search kbd{display:none}}
 @media(max-width:420px){#apps{grid-template-columns:repeat(3,1fr)}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
-#first{display:flex;gap:14px;align-items:center;margin:0 0 20px;padding:14px 18px;border-radius:18px;background:#7a4b00;border:1px solid #ffb84d;color:#fff;text-decoration:none;font-size:14px}#first b{display:block;font-size:15.5px}#first[hidden]{display:none}
 </style>
 </head>
 <body>
@@ -98,7 +97,6 @@ th.n,td.n{text-align:right}td.dim{color:var(--dim)}
     <p id="pc">🖥️ My server</p>
     <h1 id="hello">Welcome.</h1>
   </header>
-  <a id="first" hidden>🔑 <span><b>Choose your own password</b> You are still using the starting password. Open the Control Panel to change it.</span></a>
   <div id="stale" role="status">Live numbers are not updating. The server is not answering.</div>
   <section class="widgets" aria-label="Widgets">
     <div class="w"><div class="card files" id="folders"></div><span class="tag">Files</span></div>
@@ -125,15 +123,10 @@ th.n,td.n{text-align:right}td.dim{color:var(--dim)}
 <dialog id="usage" aria-labelledby="ut"><h2><span id="ut">🖥️ NOC</span><span id="pill"></span><button aria-label="Close">✕</button></h2><div id="rows"></div></dialog>
 <script>
 const $=s=>document.querySelector(s),NS='http://www.w3.org/2000/svg';
-// Browsers trust the server's certificate only at its Tailscale name. When this device can reach that name, secure links use it.
-let safe='';const secure=()=>safe||location.hostname;
-async function checkName(name){if(!name||name===location.hostname)return;let ok='';try{await fetch(`https://${name}:9444/ping`,{mode:'no-cors',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(4000)});ok=name}catch(e){}
- if(ok!==safe){const old=secure();safe=ok;for(const a of document.querySelectorAll('a[href^="https://"]')){const u=new URL(a.href);if(u.hostname===old&&['9443','9444','9090'].includes(u.port)){u.hostname=secure();a.href=u.href}}
- relink()}}
+// Every app is behind the sign-in, on https at its own port. The ones the owner opened for phones and TVs keep their own address.
+const link=u=>{const m=u.match(/^http:\/\/\{host\}:(\d+)/);return(m&&!(cfg.open||[]).includes(+m[1])?u.replace('http:','https:'):u).replace('{host}',location.hostname)};
 const relink=()=>{for(const a of document.querySelectorAll('a[data-u]'))a.href=link(a.dataset.u)};
-const watchName=name=>{checkName(name);setInterval(()=>{if(!document.hidden)checkName(name)},60000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkName(name)})};
-// Apps also have an https address at that name (secure_ports). A speed test (direct_ports) stays on the shortest way.
-const link=u=>{const m=u.match(/^http:\/\/\{host\}:(\d+)(.*)/),s=m&&(cfg.secure_ports||{})[m[1]],direct=(cfg.direct_ports||[]).includes(+(m&&m[1]))&&location.hostname!==cfg.trusted;return s&&!direct&&cfg.trusted&&secure()===cfg.trusted?`https://${cfg.trusted}:${s}${m[2]}`:u.replace('{host}',u.startsWith('https:')?secure():location.hostname)};
+const call=async(u,o)=>{const r=await fetch(u,o);if(r.status===401)location.reload();return r}; // signed out: loading the page again shows the sign-in
 const point=(a,u)=>{a.dataset.u=u;a.href=link(u)};
 const el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.textContent=h;return e};
 const size=b=>{const u=['B','KB','MB','GB','TB'];let i=0;while(b>=1000&&i<4){b/=1000;i++}return b.toFixed(b<10&&i>2?2:b<100&&i>2?1:0)+' '+u[i]};
@@ -167,7 +160,7 @@ function addApp(p){const a=el('a','app');point(a,p.url);if(!p.same_tab){a.target
   a.append(i,el('span','name',p.name));$('#apps').append(a);return a}
 // apps installed from the App Store get an icon while they are running
 function syncStore(all){const up=Object.fromEntries(Object.entries(all).filter(([,p])=>p.web));const old=syncStore.el||={};for(const n in up){if(old[n])continue;const p=up[n];old[n]=addApp({name:p.title,url:(p.https?'https':'http')+'://{host}:'+p.port+'/',icon:p.icon,emoji:p.emoji});q.oninput()}for(const n in old)if(!up[n]){old[n].remove();delete old[n]}}
-function build(){if(cfg.host){$('#pc').textContent='🖥️ '+cfg.host;document.title=cfg.host+' - Home'}$('#first').href='https://'+location.hostname+':9444/';
+function build(){if(cfg.host){$('#pc').textContent='🖥️ '+cfg.host;document.title=cfg.host+' - Home'}
  greet();setInterval(greet,60000);
  for(const f of cfg.folders){const a=el('a');point(a,f.url);a.target='_blank';a.rel='noopener';a.innerHTML=folder(f.glyph);a.append(f.name);$('#folders').append(a)}
  for(const p of cfg.apps)addApp(p);
@@ -176,7 +169,7 @@ function build(){if(cfg.host){$('#pc').textContent='🖥️ '+cfg.host;document.
 let H=null;
 const span=s=>{const m=Math.floor(s/60);return m<1?'just now':m<60?m+' min':m<2880?Math.floor(m/60)+' h':Math.floor(m/1440)+' days'};
 const when=t=>{const d=new Date(t*1000),h=d.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});return d.toDateString()===new Date().toDateString()?'Today '+h:d.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'})+' '+h};
-const portainer=(id,p)=>`https://${secure()}:9443/#!/${cfg.portainer_env}/docker/containers/${id}${p||''}`;
+const portainer=(id,p)=>`https://${location.hostname}:9443/#!/${cfg.portainer_env}/docker/containers/${id}${p||''}`;
 const out=(text,href)=>{const a=el('a','small',text);a.href=href;a.target='_blank';a.rel='noopener';return a};
 function tile(label,value,note,pct,alert){const d=el('div','tile'+(alert?' alert':''),label);d.append(el('b','',value));if(note)d.append(note);if(pct!=null){const b=el('div','bar'),i=el('i',alert?'warn':'');i.style.width=Math.min(100,pct)+'%';b.append(i);d.append(b)}return d}
 const head=(text,note)=>{const h=el('h3','',text);if(note)h.append(el('small','',note));return h};
@@ -210,24 +203,25 @@ function rows(){const s=last,pill=$('#pill');if(!s)return;const k=[],h=H;
   const ch=el('div','chips');for(const v of h.services){const c=el('span');c.append(el('i','dot'+(v.ok?'':' bad')),v.name);ch.append(c)}k.push(head('Services'),ch);
   const lg=el('ul','log');for(const e of h.events.slice(0,12)){const li=el('li');li.append(el('time','',when(e.at)),el('i','dot'+({bad:' bad',warn:' warn',info:' off'}[e.level]||'')),e.text);lg.append(li)}k.push(head('What happened'),h.events.length?lg:el('p','lbl','Nothing to report yet.'))}
  $('#rows').replaceChildren(...k)}
-async function loadHealth(){try{const r=await fetch('api/health',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;H=await r.json()}catch(e){if(H)H.age=999}if($('#usage').open)rows()}
+async function loadHealth(){try{const r=await call('api/health',{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;H=await r.json()}catch(e){if(H)H.age=999}if($('#usage').open)rows()}
 function openUsage(){rows();if(!$('#usage').open)$('#usage').showModal();loadHealth()}
 function badge(h){const b=$('#dock [data-noc]');if(!b)return;let i=b.querySelector('.badge');const n=h.bad||h.warn;if(!n){if(i)i.remove();b.setAttribute('aria-label',b.dataset.noc);return}if(!i){i=el('span','badge');b.append(i)}i.className='badge'+(h.bad?'':' warn');i.textContent=n;b.setAttribute('aria-label',`${b.dataset.noc}, ${n} to look at`)}
 const clock=t=>new Date(t*1000).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
 let asked=0;
 function speed(p){if(p.running||p.at>asked||Date.now()/1000-asked>20)asked=0;p={...p,running:p.running||asked>0};document.querySelectorAll('[data-speed]').forEach(b=>b.disabled=p.running);const n=(v,u)=>v==null?'-':(v<10?v.toFixed(1):Math.round(v))+' '+u;$('#down').textContent=n(p.down,'Mb');$('#up').textContent=n(p.up,'Mb');$('#ping').textContent=n(p.ping,'ms');$('#sptag').title=p.server?'Measured with '+p.server:'';
   $('#sptag').textContent='Speed Test'+(p.running?' · testing…':p.at?' · '+clock(p.at):p.failed?' · no answer':'')}
-async function tick(){try{const r=await fetch('api/stats'+(document.hidden?'':'?visible'),{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const s=last=await r.json();
+async function tick(){try{const r=await call('api/stats'+(document.hidden?'':'?visible'),{signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0;const s=last=await r.json();
   let d=s.drives.filter(x=>x.online&&x.name!=='System drive');if(d.some(x=>!x.starter))d=d.filter(x=>!x.starter);const _=0,sum=k=>d.reduce((a,x)=>a+x[k],0),used=sum('used'),total=sum('total');
   $('#used').textContent=size(used);$('#total').textContent='/ '+size(total);$('#left').textContent=size(sum('free'))+' left';$('#sbar').style.width=(total?100*used/total:0)+'%';
   $('#cpu').textContent=s.cpu+'%';$('#mem').textContent=size(s.mem_used);$('#temp').textContent=s.cpu_temp!=null?s.cpu_temp+'°C':'n/a';
   document.querySelectorAll('.app').forEach(a=>a.classList.toggle('off',s.status[a.dataset.name]===false));
-  speed(s.speed||{});if(JSON.stringify(s.secure_ports)!==JSON.stringify(cfg.secure_ports)){cfg.secure_ports=s.secure_ports;relink()}syncStore(s.store);
-  badge(s.health);$('#first').hidden=!s.first;if($('#usage').open)loadHealth();$('#stale').style.display='none'}catch(e){$('#stale').style.display='block'}
+  speed(s.speed||{});if(JSON.stringify(s.open)!==JSON.stringify(cfg.open)){cfg.open=s.open;relink()}syncStore(s.store);
+  badge(s.health);if($('#usage').open)loadHealth();$('#stale').style.display='none'}catch(e){$('#stale').style.display='block'}
  setTimeout(tick,document.hidden?15000:3000)}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)call('api/stats').catch(()=>{})}); // back on this tab: notice at once when signed out
 document.querySelectorAll('[data-usage]').forEach(b=>b.onclick=openUsage);
 document.querySelectorAll('[data-speed]').forEach(b=>b.onclick=async()=>{asked=Date.now()/1000;speed(last?.speed||{});
-  try{const r=await fetch('api/speedtest',{method:'POST',headers:{'Content-Type':'application/json','X-RegNAS':'install'},body:'{}',signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0}
+  try{const r=await call('api/speedtest',{method:'POST',headers:{'Content-Type':'application/json','X-RegNAS':'install'},body:'{}',signal:AbortSignal.timeout(8000)});if(!r.ok)throw 0}
   catch(e){asked=0;speed(last?.speed||{});$('#sptag').textContent='Speed Test · could not start'}});
 $('#usage h2 button').onclick=()=>$('#usage').close();
 $('#usage').onclick=e=>{if(e.target===$('#usage'))$('#usage').close()};
@@ -235,7 +229,7 @@ const q=$('#search input'),shown=()=>[...document.querySelectorAll('.app')].filt
 q.oninput=()=>{const t=q.value.trim().toLowerCase();document.querySelectorAll('.app').forEach(a=>a.style.display=a.dataset.name.toLowerCase().includes(t)?'':'none');$('#none').style.display=shown().length?'none':'block'};
 q.onkeydown=e=>{if(e.key==='Enter'&&q.value.trim()&&shown()[0])shown()[0].click();if(e.key==='Escape'){q.value='';q.oninput();q.blur()}};
 addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();q.focus()}});
-fetch('api/config').then(r=>r.json()).then(c=>{cfg=c;build();watchName(c.trusted);tick().then(()=>{if(location.hash==='#noc')openUsage()})}).catch(()=>{$('#hello').textContent='The dashboard settings could not be loaded.'});
+call('api/config').then(r=>r.json()).then(c=>{cfg=c;build();tick().then(()=>{if(location.hash==='#noc')openUsage()})}).catch(()=>{$('#hello').textContent='The dashboard settings could not be loaded.'});
 </script>
 </body>
 </html>

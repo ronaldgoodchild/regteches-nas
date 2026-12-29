@@ -25,11 +25,13 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 PORT = int(os.environ.get("PORT", "9444"))
+CHECK, HOME_PORT = int(os.environ.get("CHECK", "9446")), 8480   # where the gate asks, and where the home screen waits; both only inside the server
 ETC, VAR = Path(os.environ.get("ETC", "/etc/regnas-control")), Path(os.environ.get("CONTROL_DIR", "/var/lib/regnas-control"))
 HOME = Path(os.environ.get("HOME_DIR", "/opt/stacks/home"))
+GATE = Path("/var/lib/regnas-home/gate.json")   # the ports of the apps, written by regnas-gate
 HEALTH, BACKUPS = Path("/var/lib/regnas-home/health.json"), Path("/srv/Storage/Backups/settings")
 TASK, NOTIFY = os.environ.get("TASK", "/usr/local/sbin/regnas-control-task"), "/usr/local/sbin/regnas-notify"
 POWER = os.environ.get("POWER", "systemctl").split()   # tests put a harmless command here
@@ -41,13 +43,13 @@ IDLE, LONGEST = 1800, 12 * 3600                        # seconds until a session
 KEEP = 30 * 86400                                      # the same with "keep me signed in on this device"
 FILES = {"/xterm.js": "text/javascript", "/addon-fit.js": "text/javascript", "/xterm.css": "text/css"}
 INFO = ("shares", "security", "remote", "users", "network", "center", "region", "devices", "raid")
-CHANGES = ("share-add", "share-readonly", "share-remove", "share-password", "ssh-password", "ssh-home", "firewall-on", "tailscale", "smb", "user-add", "user-password", "user-access", "user-remove", "net-test", "timezone", "ntp", "usb-open", "usb-eject", "raid-check", "raid-putback", "raid-forget", "raid-drop-kept")
+CHANGES = ("share-add", "share-readonly", "share-remove", "share-password", "ssh-password", "ssh-home", "firewall-on", "app-open", "tailscale", "smb", "user-add", "user-password", "user-access", "user-remove", "net-test", "timezone", "ntp", "usb-open", "usb-eject", "raid-check", "raid-putback", "raid-forget", "raid-drop-kept")
 ERASE = ("raid-build", "raid-replace", "raid-remove")     # these ask for the password again
 JOBS = [("regnas-backup", "Settings backup", "Saves every app's settings to Storage. All apps pause for about a minute.", True),
         ("apt-daily-upgrade", "Security updates", "Installs security fixes by itself.", False),
         ("fstrim", "SSD clean-up", "Keeps SSDs fast.", False)]
 NAMES = {"files": ("Files", "Web file manager"), "home": ("Home screen", "The start page of this server"), "ntfy": ("Alerts", "Sends messages to your phone"),
-         "openspeedtest": ("OpenSpeedTest", "Speed test inside your home"), "portainer": ("Portainer", "Docker manager"), "wud": ("Docker Updates", "Looks for app updates")}
+         "openspeedtest": ("OpenSpeedTest", "Speed test inside your home"), "portainer": ("Portainer", "Docker manager"), "gate": ("Sign-in", "The door to the home screen and the apps"), "wud": ("Docker Updates", "Looks for app updates")}
 KINDS = ["apps", "drives", "system", "backups", "updates"]
 lock = threading.RLock()
 sessions, failures, tasks = {}, {}, []   # tasks: newest first
@@ -236,9 +238,9 @@ def backups():
 def phone():
     """What to fill in on a phone to get the alerts."""
     try:
-        return {"topic": (Path("/etc/regnas-control/topic")).read_text().strip(), "url": re.search(r"NTFY_BASE_URL=(\S+)", Path("/opt/stacks/ntfy/.env").read_text())[1]}
-    except (OSError, TypeError):
-        return {"topic": "", "url": ""}
+        return {"user": "phone", "password": json.loads((ETC / "alerts-login.json").read_text())["password"], "topic": (ETC / "topic").read_text().strip(), "url": re.search(r"NTFY_BASE_URL=(\S+)", Path("/opt/stacks/ntfy/.env").read_text())[1]}
+    except (OSError, TypeError, ValueError, KeyError):
+        return {"user": "", "password": "", "topic": "", "url": ""}
 
 
 def everything():
@@ -253,7 +255,7 @@ def everything():
         t = [{k: x[k] for k in ("id", "title", "kind", "target", "at", "end", "ok")} for x in tasks[:8]]
     return {"now": int(time.time()), "health_age": int(time.time() - h.get("at", 0)), "jobs": jobs(), "apps": apps(h), "packages": cached("packages", 300, packages), "backups": backups(),
             "reboot": Path("/run/reboot-required").exists(), "app_updates_known": slow.get("app_updates") is not None, "machine": h.get("machine") or {}, "drives": h.get("drives") or [], "raids": h.get("raids") or [],
-            "phone": phone(), "problems": h.get("problems") or [], "tasks": t, "held": held, "links": [{"name": a["name"], "url": a["url"]} for a in read_json(HOME / "apps.json", {}).get("apps", []) if "{host}" in a.get("url", "")], "secure": read_json(HEALTH.with_name("trusted-host.json"), {}).get("ports", {}), "alerts": {"off": a.get("off", []), "quiet": {"on": False, "from": "22:00", "to": "07:00", "urgent": True, **a.get("quiet", {})}}}
+            "phone": phone(), "problems": h.get("problems") or [], "tasks": t, "held": held, "links": [{"name": a["name"], "url": a["url"]} for a in read_json(HOME / "apps.json", {}).get("apps", []) if "{host}" in a.get("url", "")], "open": read_json(GATE, {}).get("open", []), "alerts": {"off": a.get("off", []), "quiet": {"on": False, "from": "22:00", "to": "07:00", "urgent": True, **a.get("quiet", {})}}}
 
 
 # ---------- actions ----------
@@ -891,8 +893,77 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def speaks_tls(port):
+    """Some apps only answer on https of their own."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as s, ctx.wrap_socket(s):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+class Gate(BaseHTTPRequestHandler):
+    """The gate (Caddy) asks here before it lets anybody through to the home screen or an app. Only reachable from the
+    server itself. 200 with a port lets the visitor through, every other answer goes back to the visitor."""
+    timeout = 60
+    protocol_version = "HTTP/1.1"
+    server_version, sys_version = "regnas", ""
+
+    def say(self, code, text="", extra=()):
+        body = json.dumps({"text": text}).encode()
+        self.send_response(code)
+        for k, v in (("Content-Type", "application/json"), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"), *extra):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        try:
+            self.say(*self.decide())
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+        except Exception as e:  # never let anybody through on a mistake
+            print("gate failed:", repr(e), flush=True)
+            self.close_connection = True
+            self.say(500, "Something went wrong. See the regnas-control log.")
+
+    def decide(self):
+        get = lambda name: self.headers.get(name, "")
+        host, uri, method = get("X-Forwarded-Host"), get("X-Forwarded-Uri"), get("X-Forwarded-Method")
+        try:
+            u = urlparse("//" + host)
+            name, port = (u.hostname or "").lower(), u.port or 443
+        except ValueError:
+            return 400, "Bad address"
+        home = get("X-Regnas-Door") == "home"
+        if name not in cached("names", 300, names):
+            return 403, "Unknown address"
+        page = method in ("GET", "HEAD") and "text/html" in get("Accept") and get("Sec-Fetch-Dest") in ("", "document")
+        m = re.search(r"(?:^|;\s*)__Host-regnas=([\w-]+)", get("Cookie"))
+        # the numbers a page asks for by itself don't keep a forgotten browser signed in
+        if not m or not session(m[1], not (home and uri.startswith(("/api/stats", "/api/health")))) or starting_password():
+            if page:
+                shown = f"[{name}]" if ":" in name else name
+                return 302, "Sign in", [("Location", f"https://{shown}:{PORT}/?to={port}{quote(uri if uri.startswith('/') else '/', safe='/')}")]
+            return 401, "Sign in"
+        # one app's page must not act in the name of the owner on another app or on the home screen
+        if get("Origin") and get("Origin").lower() != "https://" + host.lower() or get("Sec-Fetch-Site") in ("same-site", "cross-site") and get("Sec-Fetch-Mode") != "navigate":
+            return 403, "Not allowed"
+        if home:
+            return 200, "", [("X-Regnas-Port", str(HOME_PORT))]
+        if str(port) not in read_json(GATE, {}).get("apps", {}):
+            return 404, "No app is running on this port"
+        return 200, "", [("X-Regnas-Port", str(port)), *([("X-Regnas-Tls", "1")] if cached(f"tls{port}", 60, lambda: speaks_tls(port)) else [])]
+
+    def log_message(self, *a):
+        pass
+
+
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 128   # a page asks for many things at once
 
     def handle_error(self, request, client_address):
         pass  # broken connections and browsers that reject the certificate
@@ -912,7 +983,7 @@ def certificate(ctx):
     name listed, the "server" purpose and less than 398 days."""
     crt, key = ETC / "cert.pem", ETC / "key.pem"
     host = socket.gethostname()
-    want = {f"DNS:{host}", f"DNS:{host}.local", f"DNS:{host}.lan"} | {f"IP:{a}" for a in addresses()}
+    want = {"DNS:regnas.internal", f"DNS:{host}", f"DNS:{host}.local", f"DNS:{host}.lan"} | {f"IP:{a}" for a in addresses()}
     try:
         want.add("DNS:" + json.loads(run("tailscale", "status", "--json").stdout)["Self"]["DNSName"].rstrip("."))
     except (ValueError, KeyError, TypeError):
@@ -935,6 +1006,26 @@ def certificate(ctx):
 
 
 real = {"name": "", "ctx": None, "warned": 0.0}
+
+
+def gate_certificates():
+    """Gives the gate the certificates of this panel. It has to restart to notice a new one."""
+    folder, new = ETC / "gate", False
+    folder.mkdir(mode=0o700, exist_ok=True)
+    want = {"own.pem": (ETC / "cert.pem", ETC / "key.pem")}
+    if real["name"]:
+        want["tailscale.pem"] = (ETC / f"{real['name']}.crt", ETC / f"{real['name']}.key")
+    for name, parts in want.items():
+        text = b"\n".join(p.read_bytes() for p in parts)
+        if not (folder / name).exists() or (folder / name).read_bytes() != text:
+            tmp = folder / (name + ".new")
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+                f.write(text)
+            tmp.replace(folder / name)
+            new = True
+    if new and run("docker", "inspect", "-f", "{{.State.Running}}", "gate").stdout.strip() == "true":
+        run("docker", "restart", "gate", timeout=60)
+        print("the gate has a new certificate", flush=True)
 
 
 def tailnet_certificate():
@@ -973,34 +1064,11 @@ def pick_certificate(sock, name, ctx):
         sock.context = real["ctx"]
 
 
-def watch_apps():
-    """Gives an app its secure address soon after it is installed, and takes it away when the app is removed."""
-    seen, tries, due = None, 0, 0.0
-    while True:
-        time.sleep(3)
-        try:
-            at = HEALTH.with_name("containers.json").stat().st_mtime
-        except OSError:
-            continue
-        if at != seen:
-            seen, tries, due = at, 40, 0.0
-        if not tries or time.monotonic() < due or real["ctx"] is None:
-            continue
-        tries, due = tries - 1, time.monotonic() + 10
-        try:
-            d = admin("addresses")
-            if d["text"]:
-                print(d["text"], flush=True)
-            if not d["waiting"]:
-                tries = 0
-        except No as e:
-            print("secure addresses:", e, flush=True)
-
-
 def housekeeping(ctx):
     n = 0
     try:
         tailnet_certificate()
+        gate_certificates()
     except Exception as e:
         print("Tailscale certificate failed:", repr(e), flush=True)
     while True:
@@ -1020,8 +1088,10 @@ def housekeeping(ctx):
             if n % 2880 == 0:
                 certificate(ctx)
                 tailnet_certificate()
+                gate_certificates()
             elif n % 20 == 0 and real["ctx"] is None:
                 tailnet_certificate()  # Tailscale was not ready yet when this started
+                gate_certificates()
         except (Exception, SystemExit) as e:
             print("housekeeping failed:", repr(e), flush=True)
 
@@ -1032,6 +1102,7 @@ if __name__ == "__main__":
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     certificate(context)
+    gate_certificates()
     context.sni_callback = pick_certificate
     for k, s in read_json(ETC / "sessions.json", {}).items():
         sessions[k] = s
@@ -1039,6 +1110,7 @@ if __name__ == "__main__":
     # the handshake happens in each connection's own thread, so one slow visitor can't block the rest
     server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     threading.Thread(target=housekeeping, args=(context,), daemon=True).start()
-    threading.Thread(target=watch_apps, daemon=True).start()
+    gate = Server(("127.0.0.1", CHECK), Gate)
+    threading.Thread(target=gate.serve_forever, daemon=True).start()
     print(f"Control Panel on port {PORT}", flush=True)
     server.serve_forever()

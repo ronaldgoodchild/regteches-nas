@@ -2,8 +2,6 @@
   "name": "",
   "portainer_env": 1,
   "speed_minutes": { "open": 60, "closed": 720 },
-  "secure_ports": { "8085": 8445 },
-  "direct_ports": [3004],
   "folders": [
     { "name": "Downloads", "url": "http://{host}:8085/files/Storage/Downloads/", "glyph": "down" },
     { "name": "Documents", "url": "http://{host}:8085/files/Storage/Documents/", "glyph": "doc" },
@@ -16,7 +14,7 @@
     { "name": "Files", "url": "http://{host}:8085/", "emoji": "📁", "color": "#c2580d" },
     { "name": "Portainer", "url": "https://{host}:9443/", "icon": "portainer.svg" },
     { "name": "Docker Updates", "url": "http://{host}:3000/", "icon": "whats-up-docker.svg" },
-    { "name": "Alerts", "url": "http://{host}:8090/__TOPIC__", "icon": "ntfy.svg" }
+    { "name": "Alerts", "url": "https://{host}:9444/#alerts", "icon": "ntfy.svg", "always": true }
   ],
   "dock": [
     { "name": "Files", "url": "http://{host}:8085/", "glyph": "files" },

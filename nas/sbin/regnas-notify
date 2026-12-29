@@ -23,6 +23,10 @@ try:
     TOPIC = Path("/etc/regnas-control/topic").read_text().strip()  # made by the installer, different on every server
 except OSError:
     TOPIC = "regnas"
+try:
+    KEY = {"Authorization": "Bearer " + json.loads(Path("/etc/regnas-control/alerts-login.json").read_text())["token"]}  # made by regnas-address
+except (OSError, ValueError, KeyError):
+    KEY = {}
 RELAY, NAME = TOPIC + "-updates", socket.gethostname()
 LEVELS = {"min": 1, "low": 2, "default": 3, "high": 4, "urgent": 5, "max": 5}
 
@@ -48,7 +52,7 @@ def post(m):
     if m.get("link"):
         body["click"] = m["link"]
     try:
-        with urllib.request.urlopen(urllib.request.Request(NTFY, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=8) as r:
+        with urllib.request.urlopen(urllib.request.Request(NTFY, json.dumps(body).encode(), {"Content-Type": "application/json", **KEY}), timeout=8) as r:
             return r.status == 200
     except OSError as e:
         print("not delivered yet:", e, file=sys.stderr)
@@ -76,7 +80,7 @@ def flush():
     except (OSError, ValueError):
         seen = {"at": int(time.time()), "ids": []}
     try:
-        with urllib.request.urlopen(f"{NTFY}{RELAY}/json?poll=1&since={seen['at']}", timeout=8) as r:
+        with urllib.request.urlopen(urllib.request.Request(f"{NTFY}{RELAY}/json?poll=1&since={seen['at']}", headers=KEY), timeout=8) as r:
             for line in r:
                 e = json.loads(line)
                 if e.get("event") == "message" and e["id"] not in seen["ids"]:

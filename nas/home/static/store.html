@@ -87,14 +87,9 @@ function card(a){const d=a.card=el('article','app'),i=el('div','ico');const lett
  const c=el('div','cat',a.category+' ');c.append(el('span','tag'+(a.tested?' ok':''),a.tested?'Tested':'Community'));d.append(i,el('h2','',a.title),c,el('p','about',a.about));
  if(a.risky)d.append(el('p','warn','⚠️ Gets full control of this server. Install only if you trust it.'));if(a.note)d.append(el('p','note',a.note));
  const act=el('div','act');a.state=el('span');a.msg=el('p','fail');a.msg.setAttribute('role','status');a.bar=el('div','bar');a.bar.append(el('i'));a.bar.hidden=a.msg.hidden=true;act.append(a.state);a.act=act;d.append(a.msg,a.bar,act);return d}
-// Browsers trust the server's certificate only at its Tailscale name. When this device can reach that name, secure links use it.
-let safe='';const secure=()=>safe||location.hostname;
-async function checkName(name){if(!name||name===location.hostname)return;let ok='';try{await fetch(`https://${name}:9444/ping`,{mode:'no-cors',credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(4000)});ok=name}catch(e){}
- if(ok!==safe){const old=secure();safe=ok;for(const a of document.querySelectorAll('a[href^="https://"]')){const u=new URL(a.href);if(u.hostname===old&&['9443','9444','9090'].includes(u.port)){u.hostname=secure();a.href=u.href}}}}
-const watchName=name=>{checkName(name);setInterval(()=>{if(!document.hidden)checkName(name)},60000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkName(name)})};
-let trusted='',ports={},direct=[];
-const web=r=>{const s=!r.https&&ports[r.port];return s&&trusted&&secure()===trusted&&(!direct.includes(r.port)||location.hostname===trusted)?`https://${trusted}:${s}/`:`${r.https?'https':'http'}://${location.hostname}:${r.port}/`};
-const portainer=(a,p)=>`https://${secure()}:9443/#!/${env}/docker/${p}`;
+let open=[];const web=r=>`${r.https||!open.includes(r.port)?'https':'http'}://${location.hostname}:${r.port}/`;
+const call=async(u,o)=>{const r=await fetch(u,o);if(r.status===401)location.reload();return r}; // signed out: loading the page again shows the sign-in
+const portainer=(a,p)=>`https://${location.hostname}:9443/#!/${env}/docker/${p}`;
 function button(a,text,go,cls){let b;if(typeof go==='string'){b=el('a','btn '+(cls||''),text);b.target='_blank';b.rel='noopener';b.href=go}else{b=el('button','btn '+(cls||''),text);if(go)b.onclick=go;else b.disabled=true}
  b.setAttribute('aria-label',text+' '+a.title);if(a.btn)a.btn.remove();a.btn=b;a.act.append(b)}
 function paint(a){const r=up[a.name],j=jobs[a.name]||{},busy=j.state==='working',mine=saved.includes(a.name),key=JSON.stringify([busy,mine,j.state,j.text,r&&[r.web,r.port&&web(r)]]);
@@ -111,9 +106,9 @@ function paint(a){const r=up[a.name],j=jobs[a.name]||{},busy=j.state==='working'
 function removeApp(a){const d=$('#ask'),h=el('h2','','Remove '+a.title+'?'),end=el('div','end'),no=el('button','cancel','Cancel'),yes=el('button','btn','🗑️ Remove');h.id='askt';no.onclick=()=>d.close();yes.onclick=async()=>{d.close();try{await send(a,{},'remove')}catch(e){oops(a)}};end.append(no,yes);
  d.replaceChildren(h,el('p','hint','The app stops and its icon leaves the home screen. Its settings and data stay on the server, so you can put it back later just as it was.'),end);d.showModal()}
 const secretish=f=>/pass|secret|token|key|pwd/i.test(f.name);
-async function start(a){a.btn.disabled=true;try{const f=await(await fetch('api/app?id='+a.id)).json(),ask=f.fields.filter(x=>!x.select&&!x.default||/pass|pwd/i.test(x.name));if(ask.length)form(a,f.fields,ask);else await send(a,{})}catch(e){oops(a)}a.btn.disabled=false}
+async function start(a){a.btn.disabled=true;try{const f=await(await call('api/app?id='+a.id)).json(),ask=f.fields.filter(x=>!x.select&&!x.default||/pass|pwd/i.test(x.name));if(ask.length)form(a,f.fields,ask);else await send(a,{})}catch(e){oops(a)}a.btn.disabled=false}
 function oops(a,t){a.msg.className='fail';a.msg.textContent=t||'The server did not answer. Try again.';a.msg.hidden=false}
-async function send(a,vals,action="install"){const r=await fetch('api/install',{method:'POST',headers:{'Content-Type':'application/json','X-RegNAS':'install'},body:JSON.stringify({id:a.id,env:vals,action})});const t=(await r.json()).text;if(!r.ok)return oops(a,t);jobs[a.name]={state:'working',text:t};hold[a.name]=Date.now()+4000;paint(a)}
+async function send(a,vals,action="install"){const r=await call('api/install',{method:'POST',headers:{'Content-Type':'application/json','X-RegNAS':'install'},body:JSON.stringify({id:a.id,env:vals,action})});const t=(await r.json()).text;if(!r.ok)return oops(a,t);jobs[a.name]={state:'working',text:t};hold[a.name]=Date.now()+4000;paint(a)}
 const hold={};
 function field(f){const w=el('div'),l=el('label','',f.label||f.name),id='f-'+f.name,row=el('div','row');l.htmlFor=id;w.append(l);if(f.description)w.append(el('p','hint',f.description));let i;
  if(f.select){i=el('select');for(const o of f.select){const x=el('option','',o.text);x.value=o.value;x.selected=!!o.default;i.append(x)}}else{i=el('input');i.value=f.default||'';i.autocomplete='off';i.spellcheck=false}
@@ -126,10 +121,10 @@ function show(){const hit=apps.filter(match),now=hit.slice(0,limit);for(const a 
  const cards=now.map(a=>a.card),box=$('#list');if(cards.length!==box.children.length||cards.some((c,i)=>c!==box.children[i]))box.replaceChildren(...cards);
  $('#more').style.display=hit.length>limit?'block':'none';$('#more').textContent=`Show more (${hit.length-limit} left)`;
  $('#empty').textContent=cat==='Installed'&&!q.value?'Nothing from this store is running yet.':'No app matches that search.';$('#empty').style.display=hit.length?'none':'block'}
-async function poll(){let busy=false;try{const s=await(await fetch('api/stats')).json(),old=jobs;up=s.store;ports=s.secure_ports||{};saved=s.saved||[];jobs=s.installs||{};for(const n in hold)if(hold[n]>Date.now()&&(jobs[n]||{}).state!=='working')jobs[n]=old[n];
+async function poll(){let busy=false;try{const s=await(await call('api/stats')).json(),old=jobs;up=s.store;open=s.open||[];saved=s.saved||[];jobs=s.installs||{};for(const n in hold)if(hold[n]>Date.now()&&(jobs[n]||{}).state!=='working')jobs[n]=old[n];
  for(const n in jobs)if(jobs[n].state==='done'&&!up[n]&&Date.now()/1000-jobs[n].at<60)jobs[n]={state:'working',text:'Almost ready'};
  for(const n in jobs)if(jobs[n].state==='removed'&&up[n]&&Date.now()/1000-jobs[n].at<60)jobs[n]={state:'working',text:'Removing'};busy=Object.values(jobs).some(j=>j.state==='working');show()}catch(e){}setTimeout(poll,document.hidden?15000:busy?1500:5000)}
-Promise.all([fetch('api/store').then(r=>r.json()),fetch('api/config').then(r=>r.json())]).then(([s,c])=>{apps=s;env=c.portainer_env;trusted=c.trusted;if(c.host)$('#on').textContent='on '+c.host;direct=c.direct_ports||[];watchName(c.trusted);for(const a of s)a.text=(a.title+' '+a.about+' '+a.category).toLowerCase();
+Promise.all([call('api/store').then(r=>r.json()),call('api/config').then(r=>r.json())]).then(([s,c])=>{apps=s;env=c.portainer_env;if(c.host)$('#on').textContent='on '+c.host;open=c.open||[];for(const a of s)a.text=(a.title+' '+a.about+' '+a.category).toLowerCase();
  $('#count').textContent=`${s.length} apps to choose from.`;const n={};s.forEach(a=>n[a.category]=(n[a.category]||0)+1);
  for(const name of['All','Tested','Installed',...Object.keys(n).filter(k=>k!=='Other').sort(),...(n.Other?['Other']:[])]){const b=el('button','',name);b.setAttribute('aria-pressed',name==='All');b.onclick=()=>{cat=name;limit=STEP;document.querySelectorAll('#tools button').forEach(x=>x.setAttribute('aria-pressed',x===b));show()};$('#tools').insertBefore(b,q)}
  $('#more').onclick=()=>{limit+=STEP;show()};q.oninput=()=>{limit=STEP;show()};show();poll()}).catch(()=>{$('.sub').textContent='The app list could not be loaded. Refresh the page to try again.'});

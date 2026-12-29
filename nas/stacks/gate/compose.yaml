@@ -1,0 +1,22 @@
+# REGTeches NAS - the one door to the home screen and every app (Ronald Goodchild)
+name: gate
+services:
+  gate:
+    image: caddy:2-alpine
+    container_name: gate
+    labels:
+      wud.watch.digest: "true"
+    restart: always
+    network_mode: host   # it passes visitors on to the apps on this server
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      TZ: __TZ__
+      XDG_CONFIG_HOME: /tmp
+      XDG_DATA_HOME: /tmp
+    tmpfs: [/tmp]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - /etc/regnas-control/gate:/certs:ro   # only the certificates, kept fresh by regnas-control

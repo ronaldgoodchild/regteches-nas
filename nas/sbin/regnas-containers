@@ -13,7 +13,9 @@ for line in sys.stdin:
     project = re.search(r"(?:^|,)com\.docker\.compose\.project=([^,]*)", c.get("Labels", ""))
     out.append({"name": c["Names"], "image": c["Image"], "ports": ports, "project": project[1] if project else ""})
 print(json.dumps(sorted(out, key=lambda c: c["name"])))') || now=
-  if [ -n "$now" ] && [ "$now" != "$last" ]; then
+  # the rules that close the apps' ports follow every change, and come back if something removed them
+  nft list table inet regnas >/dev/null 2>&1 || last=
+  if [ -n "$now" ] && [ "$now" != "$last" ] && regnas-gate; then
     echo "$now" > "$OUT.tmp" && chmod 644 "$OUT.tmp" && mv "$OUT.tmp" "$OUT" && last=$now
   fi
   sleep 5

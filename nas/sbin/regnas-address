@@ -1,6 +1,26 @@
 #!/bin/bash
-# REGTeches NAS - phones need the server's address in every alert, and a router can change it (Ronald Goodchild)
+# REGTeches NAS - the address and the sign-in for alerts on phones (Ronald Goodchild)
+# Phones need the server's address in every alert, and a router can change it. Reading alerts takes the name "phone" and
+# its own password, sending them takes a key that only this server has. Both are made here once and differ on every server.
+umask 077
+exec 9>/run/regnas-address.lock; flock -w 120 9 || exit 1   # the timer and the installer can come at the same moment
 ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p'); [ -n "$ip" ] || exit 0
-f=/opt/stacks/ntfy/.env; [ "$(cat "$f" 2>/dev/null)" = "NTFY_BASE_URL=http://$ip:8090" ] && exit 0
-echo "NTFY_BASE_URL=http://$ip:8090" > "$f"; echo "the address is now $ip"
+f=/opt/stacks/ntfy/.env login=/etc/regnas-control/alerts-login.json topic=$(cat /etc/regnas-control/topic) || exit 1
+[ -s "$login" ] || python3 -c '
+import json, secrets, string
+pick = lambda a, n: "".join(secrets.choice(a) for _ in range(n))
+print(json.dumps({"password": "-".join(pick("abcdefghjkmnpqrstuvwxyz23456789", 4) for _ in range(4)), "token": "tk_" + pick(string.ascii_lowercase + string.digits, 29)}))' > "$login"
+get(){ python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$login" "$1"; }
+if ! grep -q '^NTFY_AUTH_USERS=' "$f" 2>/dev/null; then
+  image=$(sed -n 's/^ *image: *//p' /opt/stacks/gate/compose.yaml | head -1)
+  scramble(){ printf '%s\n' "$1" | docker run --rm -i --network none "$image" caddy hash-password --bcrypt-cost 10 | grep '^\$2[aby]\$'; }
+  phone=$(scramble "$(get password)") server=$(scramble "$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')")
+  [ -n "$phone" ] && [ -n "$server" ] || { echo "the alerts password could not be set"; exit 1; }
+  { echo "NTFY_BASE_URL="; echo "NTFY_AUTH_FILE=/var/lib/ntfy/auth.db"; echo "NTFY_AUTH_DEFAULT_ACCESS=deny-all"
+    echo "NTFY_AUTH_USERS='phone:$phone:user,server:$server:user'"; echo "NTFY_AUTH_ACCESS='phone:$topic:ro,server:$topic:rw,server:$topic-updates:rw'"
+    echo "NTFY_AUTH_TOKENS='server:$(get token):server'"; } > "$f.new" && mv "$f.new" "$f"
+fi
+w=/opt/stacks/wud/.env; grep -q '^WUD_TRIGGER_NTFY_PHONE_AUTH_TOKEN=' "$w" 2>/dev/null || echo "WUD_TRIGGER_NTFY_PHONE_AUTH_TOKEN=$(get token)" >> "$w"
+grep -qx "NTFY_BASE_URL=http://$ip:8090" "$f" && [ "${1:-}" != --start ] && exit 0
+sed -i "s|^NTFY_BASE_URL=.*|NTFY_BASE_URL=http://$ip:8090|" "$f"; echo "the address is now $ip"
 docker compose --project-directory /opt/stacks/ntfy --progress quiet up -d
