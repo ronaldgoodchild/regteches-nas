@@ -27,6 +27,7 @@ for p in "${PARTS[@]}"; do mkdir -p "$OLD/$(dirname "$p")"; mv "/$p" "$OLD/$p" &
 rm -rf "${OLD:?}/new"
 echo "Starting the apps..."; systemctl start docker "${S[@]}"
 bad=0; for p in $(cat /var/lib/regnas-control/running.txt); do f=/opt/stacks/$p/compose.yaml; [ -f "$f" ] && { docker compose --progress quiet -f "$f" up -d || bad=1; }; done
+regnas-internet --tick || true  # the internet door only stays open when everything agrees
 ((bad)) && echo "Not every app started. See Apps in the Control Panel."
 echo "DONE. The settings from before are in $OLD. Delete that folder when everything works."
 exit $bad

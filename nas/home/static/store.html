@@ -87,7 +87,7 @@ function card(a){const d=a.card=el('article','app'),i=el('div','ico');const lett
  const c=el('div','cat',a.category+' ');c.append(el('span','tag'+(a.tested?' ok':''),a.tested?'Tested':'Community'));d.append(i,el('h2','',a.title),c,el('p','about',a.about));
  if(a.risky)d.append(el('p','warn','⚠️ Gets full control of this server. Install only if you trust it.'));if(a.note)d.append(el('p','note',a.note));
  const act=el('div','act');a.state=el('span');a.msg=el('p','fail');a.msg.setAttribute('role','status');a.bar=el('div','bar');a.bar.append(el('i'));a.bar.hidden=a.msg.hidden=true;act.append(a.state);a.act=act;d.append(a.msg,a.bar,act);return d}
-let open=[];const web=r=>`${r.https||!open.includes(r.port)?'https':'http'}://${location.hostname}:${r.port}/`;
+let open=[];let net={};const web=r=>location.hostname===net.domain?((net.apps||{})[r.port]?`https://${net.apps[r.port]}.${net.domain}/`:''):`${r.https||!open.includes(r.port)?'https':'http'}://${location.hostname}:${r.port}/`;
 const call=async(u,o)=>{const r=await fetch(u,o);if(r.status===401)location.reload();return r}; // signed out: loading the page again shows the sign-in
 const portainer=(a,p)=>`https://${location.hostname}:9443/#!/${env}/docker/${p}`;
 function button(a,text,go,cls){let b;if(typeof go==='string'){b=el('a','btn '+(cls||''),text);b.target='_blank';b.rel='noopener';b.href=go}else{b=el('button','btn '+(cls||''),text);if(go)b.onclick=go;else b.disabled=true}
@@ -96,7 +96,7 @@ function paint(a){const r=up[a.name],j=jobs[a.name]||{},busy=j.state==='working'
  if(busy&&j.percent!=null){a.bar.className='bar';a.bar.firstChild.style.width=j.percent+'%'}else{a.bar.className='bar wait';a.bar.firstChild.style.width=''}
  if(a.key===key){if(busy)a.state.textContent=j.text+(j.percent!=null?` ${j.percent}%`:'');return}a.key=key;a.bar.hidden=!busy;a.msg.hidden=true;if(a.rem){a.rem.remove();a.rem=null}
  if(busy){button(a,/^Removing/.test(j.text)?'Removing':'Installing',null);a.state.textContent=j.text+(j.percent!=null?` ${j.percent}%`:'');return}
- if(r){if(r.web)button(a,'Open',web(r),'open');else button(a,'Details',portainer(a,'containers'),'open');a.state.textContent=r.web?'● Running':'● Installed, no web page yet';
+ if(r){if(r.web&&!web(r)){a.state.textContent='● Running, only opens at home';return}if(r.web)button(a,'Open',web(r),'open');else button(a,'Details',portainer(a,'containers'),'open');a.state.textContent=r.web?'● Running':'● Installed, no web page yet';
   if(mine){a.rem=el('button','rem','Remove');a.rem.setAttribute('aria-label','Remove '+a.title);a.rem.onclick=()=>removeApp(a);a.act.insertBefore(a.rem,a.btn)}if(j.state==='failed')oops(a,j.text);
   if(j.state==='done'&&(j.warn||/Moved/.test(j.text))){a.msg.className=j.warn?'fail':'fail ok';a.msg.textContent=j.text;a.msg.hidden=false}return}
  a.state.textContent='';if(a.portainer){button(a,'Use Portainer',portainer(a,`templates?template=${a.id}`));a.state.textContent='Sign in to Portainer first';return}
@@ -121,10 +121,10 @@ function show(){const hit=apps.filter(match),now=hit.slice(0,limit);for(const a 
  const cards=now.map(a=>a.card),box=$('#list');if(cards.length!==box.children.length||cards.some((c,i)=>c!==box.children[i]))box.replaceChildren(...cards);
  $('#more').style.display=hit.length>limit?'block':'none';$('#more').textContent=`Show more (${hit.length-limit} left)`;
  $('#empty').textContent=cat==='Installed'&&!q.value?'Nothing from this store is running yet.':'No app matches that search.';$('#empty').style.display=hit.length?'none':'block'}
-async function poll(){let busy=false;try{const s=await(await call('api/stats')).json(),old=jobs;up=s.store;open=s.open||[];saved=s.saved||[];jobs=s.installs||{};for(const n in hold)if(hold[n]>Date.now()&&(jobs[n]||{}).state!=='working')jobs[n]=old[n];
+async function poll(){let busy=false;try{const s=await(await call('api/stats')).json(),old=jobs;up=s.store;open=s.open||[];net=s.internet||{};saved=s.saved||[];jobs=s.installs||{};for(const n in hold)if(hold[n]>Date.now()&&(jobs[n]||{}).state!=='working')jobs[n]=old[n];
  for(const n in jobs)if(jobs[n].state==='done'&&!up[n]&&Date.now()/1000-jobs[n].at<60)jobs[n]={state:'working',text:'Almost ready'};
  for(const n in jobs)if(jobs[n].state==='removed'&&up[n]&&Date.now()/1000-jobs[n].at<60)jobs[n]={state:'working',text:'Removing'};busy=Object.values(jobs).some(j=>j.state==='working');show()}catch(e){}setTimeout(poll,document.hidden?15000:busy?1500:5000)}
-Promise.all([call('api/store').then(r=>r.json()),call('api/config').then(r=>r.json())]).then(([s,c])=>{apps=s;env=c.portainer_env;if(c.host)$('#on').textContent='on '+c.host;open=c.open||[];for(const a of s)a.text=(a.title+' '+a.about+' '+a.category).toLowerCase();
+Promise.all([call('api/store').then(r=>r.json()),call('api/config').then(r=>r.json())]).then(([s,c])=>{apps=s;env=c.portainer_env;if(c.host)$('#on').textContent='on '+c.host;open=c.open||[];net=c.internet||{};for(const a of s)a.text=(a.title+' '+a.about+' '+a.category).toLowerCase();
  $('#count').textContent=`${s.length} apps to choose from.`;const n={};s.forEach(a=>n[a.category]=(n[a.category]||0)+1);
  for(const name of['All','Tested','Installed',...Object.keys(n).filter(k=>k!=='Other').sort(),...(n.Other?['Other']:[])]){const b=el('button','',name);b.setAttribute('aria-pressed',name==='All');b.onclick=()=>{cat=name;limit=STEP;document.querySelectorAll('#tools button').forEach(x=>x.setAttribute('aria-pressed',x===b));show()};$('#tools').insertBefore(b,q)}
  $('#more').onclick=()=>{limit+=STEP;show()};q.oninput=()=>{limit=STEP;show()};show();poll()}).catch(()=>{$('.sub').textContent='The app list could not be loaded. Refresh the page to try again.'});

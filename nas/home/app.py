@@ -25,7 +25,7 @@ BASE = Path(__file__).resolve().parent
 STATIC = (BASE / "static").resolve()
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
 QUEUE = Path(os.environ.get("QUEUE_DIR", "/queue"))
-OWN = {"home", "gate", "files", "portainer", "ntfy", "wud"}
+OWN = {"home", "gate", "door", "files", "portainer", "ntfy", "wud"}
 OWNER_IDS, ZONE = os.environ.get("OWNER_IDS", "1000:1000"), os.environ.get("TZ", "UTC")  # apps run as the admin account
 SERVER_IP = os.environ.get("SERVER_IP", "127.0.0.1")
 state = {"cpu": 0.0, "status": {}, "store": {}, "speed": {}}
@@ -343,7 +343,7 @@ def stats():
         "cpu": state["cpu"], "cpu_temp": temperature(), "cores": os.cpu_count(),
         "mem_total": mem["MemTotal"], "mem_used": mem["MemTotal"] - mem["MemAvailable"],
         "uptime": float(Path("/proc/uptime").read_text().split()[0]),
-        "drives": drives, "status": state["status"], "store": state["store"], "installs": installs(), "saved": read_state("saved.json", []), "speed": state["speed"], "health": health_count(), "open": read_state("gate.json", {}).get("open", []),
+        "drives": drives, "status": state["status"], "store": state["store"], "installs": installs(), "saved": read_state("saved.json", []), "speed": state["speed"], "health": health_count(), "open": read_state("gate.json", {}).get("open", []), "internet": read_state("internet.json", {}),
     }
 
 
@@ -371,7 +371,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/stats?visible":
                 viewed = time.time()
             if path in ("/api/stats", "/api/config"):
-                data = stats() if path == "/api/stats" else {**load_config(), "host": hostname(), "wallpaper": (STATIC / "wallpaper.jpg").is_file(), "open": read_state("gate.json", {}).get("open", [])}
+                data = stats() if path == "/api/stats" else {**load_config(), "internet": read_state("internet.json", {}), "host": hostname(), "wallpaper": (STATIC / "wallpaper.jpg").is_file(), "open": read_state("gate.json", {}).get("open", [])}
                 return self.send(200, json.dumps(data).encode(), "application/json")
             if path == "/api/health":
                 return self.send(200, json.dumps(health()).encode(), "application/json")

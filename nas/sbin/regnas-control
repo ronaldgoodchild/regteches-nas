@@ -31,25 +31,32 @@ PORT = int(os.environ.get("PORT", "9444"))
 CHECK, HOME_PORT = int(os.environ.get("CHECK", "9446")), 8480   # where the gate asks, and where the home screen waits; both only inside the server
 ETC, VAR = Path(os.environ.get("ETC", "/etc/regnas-control")), Path(os.environ.get("CONTROL_DIR", "/var/lib/regnas-control"))
 HOME = Path(os.environ.get("HOME_DIR", "/opt/stacks/home"))
+DOOR = int(os.environ.get("DOOR", "9448"))              # visitors from the internet, passed on by the "door" container
+INTERNET, TWO = ETC / "internet.json", ETC / "two-step.json"
+# what works from the internet. Everything else needs the home network, or the owner's switch for full control
+AWAY = ("job", "start", "stop", "restart", "update", "update-all", "check", "system", "reboot", "alerts", "test", "signout-all", "internet-off")
+HOME_ONLY = ("internet-on", "internet-app", "internet-full")   # never from the internet, whatever the switch says
 GATE = Path("/var/lib/regnas-home/gate.json")   # the ports of the apps, written by regnas-gate
 HEALTH, BACKUPS = Path("/var/lib/regnas-home/health.json"), Path("/srv/Storage/Backups/settings")
 TASK, NOTIFY = os.environ.get("TASK", "/usr/local/sbin/regnas-control-task"), "/usr/local/sbin/regnas-notify"
 POWER = os.environ.get("POWER", "systemctl").split()   # tests put a harmless command here
 ADMIN = os.environ.get("ADMIN", "/usr/local/sbin/regnas-control-admin")
 RAID = os.environ.get("RAID", "/usr/local/sbin/regnas-raid")
+WEB = os.environ.get("WEB", "/usr/local/sbin/regnas-internet")
 MANAGER = os.environ.get("MANAGER", "/usr/local/sbin/regnas-files")
 MANAGED, DRIVES = Path(os.environ.get("FILES_RUN", "/run/regnas-files")), os.environ.get("FILES_ROOT", "/srv")
 IDLE, LONGEST = 1800, 12 * 3600                        # seconds until a session ends
 KEEP = 30 * 86400                                      # the same with "keep me signed in on this device"
 FILES = {"/xterm.js": "text/javascript", "/addon-fit.js": "text/javascript", "/xterm.css": "text/css"}
 INFO = ("shares", "security", "remote", "users", "network", "center", "region", "devices", "raid")
-CHANGES = ("share-add", "share-readonly", "share-remove", "share-password", "ssh-password", "ssh-home", "firewall-on", "app-open", "tailscale", "smb", "user-add", "user-password", "user-access", "user-remove", "net-test", "timezone", "ntp", "usb-open", "usb-eject", "raid-check", "raid-putback", "raid-forget", "raid-drop-kept")
+CHANGES = ("share-add", "share-readonly", "share-remove", "share-password", "ssh-password", "ssh-home", "firewall-on", "app-open", "internet-off", "internet-app", "tailscale", "smb", "user-add", "user-password", "user-access", "user-remove", "net-test", "timezone", "ntp", "usb-open", "usb-eject", "raid-check", "raid-putback", "raid-forget", "raid-drop-kept")
+CAREFUL = ("internet-on", "internet-full")               # these ask for the password and the code from the phone
 ERASE = ("raid-build", "raid-replace", "raid-remove")     # these ask for the password again
 JOBS = [("regnas-backup", "Settings backup", "Saves every app's settings to Storage. All apps pause for about a minute.", True),
         ("apt-daily-upgrade", "Security updates", "Installs security fixes by itself.", False),
         ("fstrim", "SSD clean-up", "Keeps SSDs fast.", False)]
 NAMES = {"files": ("Files", "Web file manager"), "home": ("Home screen", "The start page of this server"), "ntfy": ("Alerts", "Sends messages to your phone"),
-         "openspeedtest": ("OpenSpeedTest", "Speed test inside your home"), "portainer": ("Portainer", "Docker manager"), "gate": ("Sign-in", "The door to the home screen and the apps"), "wud": ("Docker Updates", "Looks for app updates")}
+         "openspeedtest": ("OpenSpeedTest", "Speed test inside your home"), "portainer": ("Portainer", "Docker manager"), "door": ("Internet access", "The door for visitors from the internet"), "gate": ("Sign-in", "The door to the home screen and the apps"), "wud": ("Docker Updates", "Looks for app updates")}
 KINDS = ["apps", "drives", "system", "backups", "updates"]
 lock = threading.RLock()
 sessions, failures, tasks = {}, {}, []   # tasks: newest first
@@ -108,6 +115,75 @@ def password_stamp():
         return 0
 
 
+# ---------- the code from the phone ----------
+pending = {}
+
+
+def one_code(secret, step):
+    h = hmac.new(base64.b32decode(secret), step.to_bytes(8, "big"), "sha1").digest()
+    at = h[-1] & 15
+    return f"{(int.from_bytes(h[at:at + 4], 'big') & 0x7fffffff) % 1000000:06d}"
+
+
+def two_step():
+    return bool(read_json(TWO, {}).get("secret"))
+
+
+def code_ok(text):
+    """The six digits from the owner's phone, or one of the recovery codes. Each works once. True when no code is set up."""
+    with lock:
+        d = read_json(TWO, {}) if TWO.exists() else {}
+        if not d and not TWO.exists():
+            return True
+        text = re.sub(r"[\s-]", "", str(text or "")).lower()
+        now = int(time.time()) // 30
+        for step in (now - 1, now, now + 1):
+            if step > d["last"] and hmac.compare_digest(one_code(d["secret"], step), text.encode("ascii", "replace").decode()):
+                write_json(TWO, {**d, "last": step}, 0o600)
+                return True
+        mark = hashlib.sha256(text.encode()).hexdigest()
+        if len(text) == 10 and mark in d["recovery"]:
+            write_json(TWO, {**d, "recovery": [r for r in d["recovery"] if r != mark]}, 0o600)
+            return True
+        return False
+
+
+def set_two_step(d):
+    if d.get("op") == "start":
+        if two_step():
+            raise No("It is on already.")
+        secret = base64.b32encode(secrets.token_bytes(20)).decode()
+        pending.update(secret=secret, at=time.time())
+        name = quote(f"NAS {socket.gethostname()}")
+        r = subprocess.run(["qrencode", "-t", "ASCII", "-m", "2", "-o", "-"], input=f"otpauth://totp/{name}:admin?secret={secret}&issuer={name}", capture_output=True, text=True, timeout=10)
+        return {"key": " ".join(re.findall("....", secret)), "picture": [line[::2] for line in r.stdout.splitlines()]}
+    if d.get("op") == "on":
+        if not pending or time.time() - pending["at"] > 900:
+            raise No("That took too long. Start again.")
+        text, now = re.sub(r"\s", "", str(d.get("code", ""))), int(time.time()) // 30
+        step = next((s for s in (now - 1, now, now + 1) if one_code(pending["secret"], s) == text), None)
+        if step is None:
+            raise No("That code is not right. Check that the clock of your phone is right, and try the next code.")
+        codes = ["".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(10)) for _ in range(8)]
+        write_json(TWO, {"secret": pending["secret"], "last": step, "recovery": [hashlib.sha256(c.encode()).hexdigest() for c in codes]}, 0o600)
+        pending.clear()
+        with lock:  # everybody signs in again, with the code
+            sessions.clear()
+            keep_sessions()
+        return {"text": "From now on signing in asks for a code from your phone", "codes": [c[:5] + "-" + c[5:] for c in codes]}
+    if d.get("op") == "off":
+        if internet().get("on"):
+            raise No("Turn off internet access first. It never works without the code.")
+        TWO.unlink(missing_ok=True)
+        return {"text": "Signing in only asks for the password now"}
+    raise No("Unknown action.")
+
+
+def internet():
+    """The owner's choices for the internet door, written by regnas-internet."""
+    return read_json(INTERNET, {})
+
+
 def blocked(ip):
     """Seconds this address, or everybody after many wrong tries, has to wait. 0 also counts this try as a wrong one,
     in the same step, so many tries at once don't slip through."""
@@ -117,7 +193,8 @@ def blocked(ip):
             failures[k] = [t for t in failures[k] if now - t < 600]
             if not failures[k]:
                 del failures[k]
-        mine, everyone = failures.get(ip, []), sorted(t for v in failures.values() for t in v)
+        # guessing from the internet must not lock out the people at home
+        mine, everyone = failures.get(ip, []), sorted(t for k, v in failures.items() if k.startswith("net:") == ip.startswith("net:") for t in v)
         if len(mine) >= 5:
             return int(600 - (now - mine[-5])) + 1
         if len(everyone) >= 25:
@@ -127,7 +204,7 @@ def blocked(ip):
 
 
 def tidy(now):
-    for k in [k for k, s in sessions.items() if now - s["seen"] > (KEEP if s["keep"] else IDLE) or now - s["start"] > (KEEP if s["keep"] else LONGEST) or s["stamp"] != password_stamp()]:
+    for k in [k for k, s in sessions.items() if s.get("parent") and s["parent"] not in sessions or now - s["seen"] > (KEEP if s["keep"] else IDLE) or now - s["start"] > (KEEP if s["keep"] else LONGEST) or s["stamp"] != password_stamp()]:
         del sessions[k]
 
 
@@ -136,24 +213,31 @@ def keep_sessions():
     write_json(ETC / "sessions.json", {k: s for k, s in sessions.items() if s["keep"]}, 0o600)
 
 
-def new_session(ip, keep):
+def new_session(ip, keep, net=False, **more):
     token, now = secrets.token_urlsafe(32), time.time()
     with lock:
         failures.pop(ip, None)
         tidy(now)
-        sessions[hashlib.sha256(token.encode()).hexdigest()] = {"start": now, "seen": now, "stamp": password_stamp(), "keep": keep, "ip": ip}
+        sessions[hashlib.sha256(token.encode()).hexdigest()] = {"start": now, "seen": now, "stamp": password_stamp(), "keep": keep, "ip": ip, "net": net, **more}
         if keep:
             keep_sessions()
     return token
 
 
-def session(token, active):
+def session(token, active, net=False, app=None):
+    """A session only counts at the door where it was made: at home, from the internet, or for one app from the internet."""
     now = time.time()
     with lock:
         tidy(now)
         s = sessions.get(hashlib.sha256((token or "").encode()).hexdigest())
-        if s and active:
+        if not s or s.get("net", False) != net or s.get("app") != app:
+            return None
+        if app and s["parent"] not in sessions:  # signed out
+            return None
+        if active:
             s["seen"] = now
+            if app:
+                sessions[s["parent"]]["seen"] = now
         return s
 
 
@@ -266,7 +350,7 @@ class No(Exception):
 def admin(command, data=None, timeout=65):
     """Shared folders, security and remote access: done by regnas-control-admin, outside this closed-in service."""
     try:
-        r = subprocess.run(["systemd-run", "--pipe", "--wait", "--collect", "--quiet", RAID if command.startswith("raid") else ADMIN, command], input=json.dumps(data or {}), capture_output=True, text=True, errors="replace", timeout=timeout)
+        r = subprocess.run(["systemd-run", "--pipe", "--wait", "--collect", "--quiet", RAID if command.startswith("raid") else WEB if command.startswith("internet") else ADMIN, command], input=json.dumps(data or {}), capture_output=True, text=True, errors="replace", timeout=timeout)
         d = json.loads(r.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         print(command, "failed:", type(e).__name__, flush=True)
@@ -490,7 +574,7 @@ class Frames:
                 yield 1, whole
 
 
-def talk(conn, token, term):
+def talk(conn, token, term, net=False):
     """Carries keys and screen output between one page and the terminal until either side ends or the sign-in runs out."""
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_w, False)
@@ -507,10 +591,10 @@ def talk(conn, token, term):
             if over:
                 conn.sendall(frame(1, b'{"over":true}') + frame(8, struct.pack("!H", 1000)))
                 return
-            ready = [conn] if conn.pending() else select.select([conn, wake_r], [], [], 20)[0]
+            ready = [conn] if getattr(conn, "pending", int)() else select.select([conn, wake_r], [], [], 20)[0]
             if time.monotonic() - checked > 15:
                 checked = time.monotonic()
-                if not session(token, False):
+                if not session(token, False, net) or net and not internet().get("full"):
                     conn.sendall(frame(8, struct.pack("!H", 4001)))
                     return
                 conn.sendall(frame(9, b""))
@@ -534,7 +618,7 @@ def talk(conn, token, term):
                     if kind != 1:
                         continue
                     m = json.loads(body)
-                    if not session(token, "keys" in m):
+                    if not session(token, "keys" in m, net):
                         conn.sendall(frame(8, struct.pack("!H", 4001)))
                         return
                     if isinstance(m.get("keys"), str):
@@ -693,7 +777,7 @@ def names():
 
 
 class Handler(BaseHTTPRequestHandler):
-    timeout = 30
+    timeout, net = 30, False
     protocol_version = "HTTP/1.1"
     server_version, sys_version = "regnas", ""
 
@@ -716,17 +800,24 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return False
 
+    def visitor(self):
+        """Wrong passwords are counted for each address."""
+        return ("net:" if self.net else "") + self.client_address[0]
+
+    def limited(self):
+        return self.net and not internet().get("full")
+
     def who(self):
         """The address and the kind of device, for the log. Devices away from home can share one home address."""
         ua = self.headers.get("User-Agent", "")
-        return self.client_address[0] + next((f" ({n})" for k, n in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows PC"), ("Macintosh", "Mac"), ("Linux", "Linux")) if k in ua), "")
+        return ("internet " if self.net else "") + self.client_address[0] + next((f" ({n})" for k, n in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows PC"), ("Macintosh", "Mac"), ("Linux", "Linux")) if k in ua), "")
 
     def token(self):
         m = re.search(r"(?:^|;\s*)__Host-regnas=([\w-]+)", self.headers.get("Cookie", ""))
         return m[1] if m else ""
 
     def signed_in(self):
-        return session(self.token(), self.headers.get("X-Idle") != "1")
+        return session(self.token(), self.headers.get("X-Idle") != "1", self.net)
 
     def answer(self, work):
         try:
@@ -756,6 +847,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, (HOME / "control/control.html").read_bytes().replace(b"__NONCE__", nonce.encode()), "text/html; charset=utf-8", nonce=nonce)
         if u.path == "/wallpaper.jpg" and (HOME / "static/wallpaper.jpg").is_file():
             return self.send(200, (HOME / "static/wallpaper.jpg").read_bytes(), "image/jpeg")
+        if u.path in ("/terminal", "/api/terminal") and self.limited():
+            return self.send(403, {"text": "The Terminal only works at home and over Tailscale."})
         if u.path == "/terminal":
             nonce = secrets.token_urlsafe(16)
             return self.send(200, (HOME / "control/terminal.html").read_bytes().replace(b"__NONCE__", nonce.encode()), "text/html; charset=utf-8", nonce=nonce, loose=True)
@@ -767,11 +860,11 @@ class Handler(BaseHTTPRequestHandler):
         if u.path not in ("/api/state", "/api/log", "/api/info", "/api/terminal"):
             return self.send(404, {"text": "Not found"})
         if not self.signed_in():
-            return self.send(401, {"text": "Sign in", "ready": password_stamp() != 0})
+            return self.send(401, {"text": "Sign in", "ready": password_stamp() != 0, "two": two_step(), "net": self.net})
         if starting_password():
             return self.send(403, {"text": "Choose your own password first.", "change": True})
         if u.path == "/api/state":
-            return self.send(200, everything())
+            return self.send(200, {**everything(), "two": two_step(), "net": self.net, "limited": self.limited()})
         if u.path == "/api/info":
             what = parse_qs(u.query).get("what", [""])[0]
             if what not in INFO:
@@ -801,7 +894,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
         print(f"{self.who()}: terminal opened", flush=True)
         try:
-            talk(self.connection, self.token(), term)
+            talk(self.connection, self.token(), term, self.net)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass  # the page went away or sent nonsense
         print(f"{self.who()}: terminal closed", flush=True)
@@ -819,20 +912,34 @@ class Handler(BaseHTTPRequestHandler):
             assert isinstance(d, dict)
         except (ValueError, AssertionError):
             return self.send(400, {"text": "Bad request"})
-        ip = self.client_address[0]
+        ip = self.visitor()
         if self.path == "/api/login":
             return self.login(ip, d)
         if not self.signed_in():
-            return self.send(401, {"text": "Sign in", "ready": password_stamp() != 0})
+            return self.send(401, {"text": "Sign in", "ready": password_stamp() != 0, "two": two_step(), "net": self.net})
         if self.path == "/api/logout":
             with lock:
                 sessions.pop(hashlib.sha256(self.token().encode()).hexdigest(), None)
                 keep_sessions()
             return self.send(200, {"text": "Signed out"}, extra=[("Set-Cookie", "__Host-regnas=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0")])
         if self.path == "/api/password":
+            if self.net:
+                return self.send(409, {"text": "Change the password at home or over Tailscale."})
             return self.password(ip, d)
         if starting_password():
             return self.send(403, {"text": "Choose your own password first.", "change": True})
+        if self.path == "/api/ticket" and self.net:
+            return self.send(200, {"url": ticket(self.token(), d)})
+        if self.path == "/api/two-step" and not self.net:
+            if d.get("op") in ("on", "off") and not self.prove(ip, d, d["op"] == "off"):
+                return
+            a = set_two_step(d)
+            print(f"{self.who()}: phone code {d['op']}", flush=True)
+            if d["op"] != "on":
+                return self.send(200, a)
+            return self.send(200, a, extra=[("Set-Cookie", f"__Host-regnas={new_session(ip, False)}; Path=/; Secure; HttpOnly; SameSite=Strict")])
+        if self.limited() and (self.path not in ("/api/files", "/api/do") or self.path == "/api/files" and d.get("op") == "start" and d.get("kind") == "empty" or self.path == "/api/do" and d.get("action") not in AWAY) or self.net and d.get("action") in HOME_ONLY:
+            return self.send(409, {"text": "This only works at home or over Tailscale."})
         if self.path == "/api/files":
             a = manage(d)
             if d.get("op") in ("new", "rename", "trash", "restore", "start", "cancel"):
@@ -850,7 +957,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(409, {"text": "That Control Panel password is not right. Nothing was changed."})
             with lock:
                 failures.pop(ip, None)
-        text = act(d)
+        if d.get("action") in CAREFUL:
+            if not self.prove(ip, d, True):
+                return
+            if not two_step():
+                raise No("Set up the code from your phone first.")
+            text = admin(d["action"], {k: v for k, v in d.items() if k not in ("action", "password", "code")}, 115)["text"]
+        else:
+            text = act(d)
+        if d.get("action") == "internet-off":
+            with lock:
+                for k in [k for k, x in sessions.items() if x.get("net")]:
+                    del sessions[k]
         print(f"{self.who()}: {d.get('action')} {d.get('target') or d.get('name') or ''}".strip(), flush=True)
         self.send(200, {"text": text})
 
@@ -858,23 +976,40 @@ class Handler(BaseHTTPRequestHandler):
         stamp = password_stamp()
         if not stamp:
             return self.send(409, {"text": "No password has been set yet."})
+        if self.net and not two_step():
+            return self.send(403, {"text": "This needs the code from your phone, and that is not set up."})
+        if not self.prove(ip, d, True, 401, "That name, password or code is not right." if two_step() else "That name or password is not right.", str(d.get("user", "")).strip().lower() == "admin"):
+            return
+        self.welcome(ip, d.get("keep") is True and not self.net, "Welcome", "signed in")
+        if self.net:
+            tell("Someone signed in from the internet", f"{self.who()} signed in as admin. Was it not you? Open the Control Panel at home, External Access, and turn internet access off. Then change the password.")
+
+    def prove(self, ip, d, code, status=409, text="", more=True):
+        """The password, and the code from the phone when that is set up. Says no by itself and counts the wrong tries."""
         wait = blocked(ip)
         if wait:
-            return self.send(429, {"text": f"Too many wrong passwords. Try again in {wait // 60 + 1} minutes."})
-        if not isinstance(d.get("password"), str) or not password_ok(d["password"]) or str(d.get("user", "")).strip().lower() != "admin":
-            print(f"{self.who()}: wrong password", flush=True)
-            time.sleep(1)
-            return self.send(401, {"text": "That name or password is not right."})
-        self.welcome(ip, d.get("keep") is True, "Welcome", "signed in")
+            if self.net:
+                tell("Wrong passwords from the internet", "Somebody keeps trying to sign in from the internet. New tries have to wait. If it goes on, turn internet access off in the Control Panel, External Access.", 3600)
+            self.send(429, {"text": f"Too many wrong passwords. Try again in {wait // 60 + 1} minutes."})
+            return False
+        good = isinstance(d.get("password"), str) and password_ok(d["password"])
+        if good and more and (not code or code_ok(d.get("code"))):
+            with lock:
+                failures.pop(ip, None)
+            return True
+        print(f"{self.who()}: wrong password", flush=True)
+        time.sleep(1)
+        self.send(status, {"text": text or ("The password or the code is not right. Nothing was changed." if code and two_step() else "The password is not right. Nothing was changed.")})
+        return False
 
     def welcome(self, ip, keep, text, note):
-        token = new_session(ip, keep)
+        token = new_session(ip, keep, self.net)
         print(f"{self.who()}: {note}", flush=True)
         self.send(200, {"text": text}, extra=[("Set-Cookie", f"__Host-regnas={token}; Path=/; Secure; HttpOnly; SameSite=Strict" + (f"; Max-Age={KEEP}" if keep else ""))])
 
     def password(self, ip, d):
         """A new password, for this panel and everything else at once. It asks for the old one, and signs every other device out."""
-        new, keep = d.get("new"), session(self.token(), True)["keep"]
+        new, keep = d.get("new"), session(self.token(), True, self.net)["keep"]
         if not isinstance(new, str) or not 12 <= len(new) <= 64 or not new.isprintable():
             raise No("Use 12 to 64 characters.")
         wait = blocked(ip)
@@ -902,6 +1037,47 @@ def speaks_tls(port):
             return True
     except (OSError, ValueError):
         return False
+
+
+told = {}
+
+
+def tell(title, text, pause=0):
+    """A message on the owner's phone, whatever is switched off there."""
+    if time.time() - told.get(title, 0) < pause:
+        return
+    told[title] = time.time()
+    threading.Thread(target=run, args=(NOTIFY, "-", "high", "warning", f"{socket.gethostname()}: {title}", text), daemon=True).start()
+
+
+tickets = {}   # one app each, used once within a minute
+
+
+def ticket(token, d):
+    """Somebody who is signed in on the main address goes on to an app on its own address, where the browser keeps a separate
+    sign-in that opens only that app."""
+    w, app, to = internet(), str(d.get("app", "")), str(d.get("to", "/"))
+    if app not in w.get("apps", {}):
+        raise No("That app is not open to the internet.")
+    t = secrets.token_urlsafe(32)
+    with lock:
+        for k in [k for k, x in tickets.items() if time.time() - x["at"] > 60]:
+            del tickets[k]
+        tickets[hashlib.sha256(t.encode()).hexdigest()] = {"app": app, "to": quote(to if to.startswith("/") else "/", safe="/?&=%#+,;:@!$'()*~[]"), "at": time.time(), "parent": hashlib.sha256(token.encode()).hexdigest()}
+    return f"https://{app}.{w['domain']}/.regnas/in?t={t}"
+
+
+class Door(Handler):
+    """The Control Panel for visitors from the internet. Only the door container reaches this port, and it says who is asking."""
+    net = True
+
+    def answer(self, work):
+        self.client_address = (self.headers.get("X-Forwarded-For", "unknown").split(",")[-1].strip()[:60], 0)
+        super().answer(work)
+
+    def host_ok(self):
+        w = internet()
+        return bool(w.get("on")) and self.headers.get("Host", "").lower() == w.get("domain")
 
 
 class Gate(BaseHTTPRequestHandler):
@@ -937,25 +1113,72 @@ class Gate(BaseHTTPRequestHandler):
             name, port = (u.hostname or "").lower(), u.port or 443
         except ValueError:
             return 400, "Bad address"
+        if get("X-Regnas-Door") == "net":
+            return self.from_internet(name, host, uri, method)
         home = get("X-Regnas-Door") == "home"
         if name not in cached("names", 300, names):
             return 403, "Unknown address"
-        page = method in ("GET", "HEAD") and "text/html" in get("Accept") and get("Sec-Fetch-Dest") in ("", "document")
-        m = re.search(r"(?:^|;\s*)__Host-regnas=([\w-]+)", get("Cookie"))
+        page, m = self.page(method), self.token()
         # the numbers a page asks for by itself don't keep a forgotten browser signed in
-        if not m or not session(m[1], not (home and uri.startswith(("/api/stats", "/api/health")))) or starting_password():
+        if not session(m, not (home and uri.startswith(("/api/stats", "/api/health")))) or starting_password():
             if page:
                 shown = f"[{name}]" if ":" in name else name
                 return 302, "Sign in", [("Location", f"https://{shown}:{PORT}/?to={port}{quote(uri if uri.startswith('/') else '/', safe='/')}")]
             return 401, "Sign in"
-        # one app's page must not act in the name of the owner on another app or on the home screen
-        if get("Origin") and get("Origin").lower() != "https://" + host.lower() or get("Sec-Fetch-Site") in ("same-site", "cross-site") and get("Sec-Fetch-Mode") != "navigate":
+        if self.other_page(host):
             return 403, "Not allowed"
         if home:
             return 200, "", [("X-Regnas-Port", str(HOME_PORT))]
         if str(port) not in read_json(GATE, {}).get("apps", {}):
             return 404, "No app is running on this port"
+        return self.through(port)
+
+    def through(self, port):
         return 200, "", [("X-Regnas-Port", str(port)), *([("X-Regnas-Tls", "1")] if cached(f"tls{port}", 60, lambda: speaks_tls(port)) else [])]
+
+    def page(self, method):
+        return method in ("GET", "HEAD") and "text/html" in self.headers.get("Accept", "") and self.headers.get("Sec-Fetch-Dest", "") in ("", "document")
+
+    def token(self):
+        m = re.search(r"(?:^|;\s*)__Host-regnas=([\w-]+)", self.headers.get("Cookie", ""))
+        return m[1] if m else ""
+
+    def other_page(self, host):
+        """One app's page must not act in the name of the owner on another app or on the home screen."""
+        get = lambda name: self.headers.get(name, "")
+        return get("Origin") and get("Origin").lower() != "https://" + host.lower() or get("Sec-Fetch-Site") in ("same-site", "cross-site") and get("Sec-Fetch-Mode") != "navigate"
+
+    def from_internet(self, name, host, uri, method):
+        """The main address shows the home screen. Each app the owner picked has its own address in front of it."""
+        w = internet()
+        domain, uri = w.get("domain") or "", uri if uri.startswith("/") else "/"
+        if not w.get("on") or not domain or host.lower() != name:
+            return 403, "Unknown address"
+        app = name.removesuffix("." + domain) if name.endswith("." + domain) else None
+        if name != domain and app not in w.get("apps", {}):
+            return 403, "Unknown address"
+        if app and uri.startswith("/.regnas/in?"):
+            t = parse_qs(uri.partition("?")[2]).get("t", [""])[0]
+            with lock:
+                k = tickets.pop(hashlib.sha256(t.encode()).hexdigest(), None)
+            if not k or k["app"] != app or time.time() - k["at"] > 60 or k["parent"] not in sessions:
+                return 302, "Sign in", [("Location", f"https://{domain}/panel/?app={app}")]
+            token = new_session("net:app", False, True, app=app, parent=k["parent"])
+            return 302, "Welcome", [("Location", f"https://{name}{k['to']}"), ("Set-Cookie", f"__Host-regnas={token}; Path=/; Secure; HttpOnly; SameSite=Lax")]
+        if not session(self.token(), app or not uri.startswith(("/api/stats", "/api/health")), True, app) or starting_password() or not two_step():
+            if self.page(method):
+                return 302, "Sign in", [("Location", f"https://{domain}/panel/?" + (f"app={app}&" if app else "") + "to=" + quote(uri, safe="/"))]
+            return 401, "Sign in"
+        if self.other_page(host):
+            return 403, "Not allowed"
+        if not app:
+            if method not in ("GET", "HEAD") and uri != "/api/speedtest" and not w.get("full"):
+                return 403, "This only works at home or over Tailscale."
+            return 200, "", [("X-Regnas-Port", str(HOME_PORT))]
+        a = w["apps"][app]
+        if read_json(GATE, {}).get("apps", {}).get(str(a["port"])) != a["container"]:
+            return 404, "This app is not running"
+        return self.through(a["port"])
 
     def log_message(self, *a):
         pass
@@ -1112,5 +1335,6 @@ if __name__ == "__main__":
     threading.Thread(target=housekeeping, args=(context,), daemon=True).start()
     gate = Server(("127.0.0.1", CHECK), Gate)
     threading.Thread(target=gate.serve_forever, daemon=True).start()
+    threading.Thread(target=Server(("127.0.0.1", DOOR), Door).serve_forever, daemon=True).start()
     print(f"Control Panel on port {PORT}", flush=True)
     server.serve_forever()

@@ -38,7 +38,7 @@ const send=o=>{if(ws&&ws.readyState===1)ws.send(JSON.stringify(o))};
 function keys(d){if(!ready)return;if(ctrl&&d.length===1){const c=d.toUpperCase().charCodeAt(0);if(c>=64&&c<=95)d=String.fromCharCode(c&31);ctrl=false;$('[data-k=ctrl]').classList.remove('on')}for(let i=0;i<d.length;i+=8000)send({keys:d.slice(i,i+8000)})}
 async function connect(fresh){clearTimeout(timer);if(ws){ws.onclose=null;ws.close()}ready=false;ended=false;say('');dot('','Connecting');
  try{const r=await fetch('api/state',{headers:{'X-Idle':'1'},signal:AbortSignal.timeout(15000)});if(r.status===401||r.status===403)return location.replace('./#terminal')}catch(e){return again()}
- fit.fit();const w=ws=new WebSocket(`wss://${location.host}/api/terminal?cols=${term.cols}&rows=${term.rows}${fresh?'&new=1':''}`);w.binaryType='arraybuffer';term.reset();
+ fit.fit();const w=ws=new WebSocket(new URL('api/terminal',location.href).href.replace('https:','wss:')+`?cols=${term.cols}&rows=${term.rows}${fresh?'&new=1':''}`);w.binaryType='arraybuffer';term.reset();
  w.onopen=()=>{tries=0;dot('on','Connected')};
  w.onmessage=e=>{if(typeof e.data!=='string')return term.write(new Uint8Array(e.data));const m=JSON.parse(e.data);if(m.ready)term.write('',()=>{ready=true;size();term.focus()});if(m.over){ended=true;ready=false}};
  w.onclose=e=>{if(w!==ws)return;ready=false;dot('off','Not connected');if(e.code===4001)location.replace('./#terminal');else if(ended)say('This terminal has ended.','Start a new one',()=>connect(false));else again()}}

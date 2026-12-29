@@ -42,7 +42,7 @@ h1{font-size:clamp(30px,5vw,48px);font-weight:700;letter-spacing:-.02em;margin-t
 .app:hover .ico{transform:scale(1.08)}
 .ico img{width:46px;height:46px;object-fit:contain}
 /* only apps that answer are shown */
-.app.off{display:none!important}
+.app.off,.away{display:none!important}.w:has(#folders>.away):not(:has(#folders>a:not(.away))){display:none}
 #none{display:none;text-shadow:0 1px 6px #000}
 footer{font-size:12px;text-shadow:0 1px 4px #000}
 .bottom{position:fixed;left:0;right:0;bottom:16px;display:flex;flex-direction:column;align-items:center;gap:12px;pointer-events:none}
@@ -124,10 +124,13 @@ th.n,td.n{text-align:right}td.dim{color:var(--dim)}
 <script>
 const $=s=>document.querySelector(s),NS='http://www.w3.org/2000/svg';
 // Every app is behind the sign-in, on https at its own port. The ones the owner opened for phones and TVs keep their own address.
-const link=u=>{const m=u.match(/^http:\/\/\{host\}:(\d+)/);return(m&&!(cfg.open||[]).includes(+m[1])?u.replace('http:','https:'):u).replace('{host}',location.hostname)};
-const relink=()=>{for(const a of document.querySelectorAll('a[data-u]'))a.href=link(a.dataset.u)};
+// from the internet only the picked apps have an address, in front of the main one. Anything else is hidden there
+const away=()=>cfg.internet&&location.hostname===cfg.internet.domain;
+const outside=u=>{const m=u.match(/^https?:\/\/\{host\}:(\d+)(.*)/);if(!m)return u;if(m[1]==='9444')return m[2]==='/terminal'&&!cfg.internet.full?'':'/panel'+m[2];const n=(cfg.internet.apps||{})[m[1]];return n?`https://${n}.${cfg.internet.domain}${m[2]}`:''};
+const link=u=>{if(away())return outside(u);const m=u.match(/^http:\/\/\{host\}:(\d+)/);return(m&&!(cfg.open||[]).includes(+m[1])?u.replace('http:','https:'):u).replace('{host}',location.hostname)};
+const relink=()=>{for(const a of document.querySelectorAll('a[data-u]'))point(a,a.dataset.u)};
 const call=async(u,o)=>{const r=await fetch(u,o);if(r.status===401)location.reload();return r}; // signed out: loading the page again shows the sign-in
-const point=(a,u)=>{a.dataset.u=u;a.href=link(u)};
+const point=(a,u)=>{a.dataset.u=u;const h=link(u);if(h)a.href=h;else a.removeAttribute('href');a.classList.toggle('away',!h)};
 const el=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.textContent=h;return e};
 const size=b=>{const u=['B','KB','MB','GB','TB'];let i=0;while(b>=1000&&i<4){b/=1000;i++}return b.toFixed(b<10&&i>2?2:b<100&&i>2?1:0)+' '+u[i]};
 const rich=(a,b,body)=>`<svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="g${a.slice(1)}" x2="0" y2="1"><stop stop-color="${a}"/><stop offset="1" stop-color="${b}"/></linearGradient></defs><rect width="64" height="64" rx="16" fill="url(#g${a.slice(1)})"/>${body}</svg>`;
@@ -215,7 +218,7 @@ async function tick(){try{const r=await call('api/stats'+(document.hidden?'':'?v
   $('#used').textContent=size(used);$('#total').textContent='/ '+size(total);$('#left').textContent=size(sum('free'))+' left';$('#sbar').style.width=(total?100*used/total:0)+'%';
   $('#cpu').textContent=s.cpu+'%';$('#mem').textContent=size(s.mem_used);$('#temp').textContent=s.cpu_temp!=null?s.cpu_temp+'°C':'n/a';
   document.querySelectorAll('.app').forEach(a=>a.classList.toggle('off',s.status[a.dataset.name]===false));
-  speed(s.speed||{});if(JSON.stringify(s.open)!==JSON.stringify(cfg.open)){cfg.open=s.open;relink()}syncStore(s.store);
+  speed(s.speed||{});if(JSON.stringify([s.open,s.internet])!==JSON.stringify([cfg.open,cfg.internet])){cfg.open=s.open;cfg.internet=s.internet;relink()}syncStore(s.store);
   badge(s.health);if($('#usage').open)loadHealth();$('#stale').style.display='none'}catch(e){$('#stale').style.display='block'}
  setTimeout(tick,document.hidden?15000:3000)}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)call('api/stats').catch(()=>{})}); // back on this tab: notice at once when signed out

@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 
 OPEN, OUT = Path("/etc/regnas-control/open-apps.json"), Path("/var/lib/regnas-home/gate.json")
-ALWAYS, NEVER = {"ntfy"}, {"home", "gate", "portainer", "wud", "files"}
+ALWAYS, NEVER = {"ntfy"}, {"home", "gate", "door", "portainer", "wud", "files"}
 RULES = """table inet regnas
 delete table inet regnas
 table inet regnas {
@@ -34,6 +34,13 @@ table inet regnas {
     fib daddr type != local return
     ip saddr @home4 tcp dport @open_tcp return
     tcp dport @apps redirect to :9445
+  }
+  set visitors { type ipv4_addr; size 65535; flags dynamic,timeout; timeout 1m; }
+  set lines { type ipv4_addr; size 65535; flags dynamic; }
+  chain door {
+    type filter hook input priority -10; policy accept;
+    tcp dport 9447 ct state new add @lines { ip saddr ct count over 150 } drop
+    tcp dport 9447 ct state new update @visitors { ip saddr limit rate over 20/second burst 200 packets } drop
   }
   chain guard {
     type filter hook forward priority -10; policy accept;

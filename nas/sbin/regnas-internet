@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""REGTeches NAS - the optional door to the internet (Ronald Goodchild)
+
+  regnas-internet COMMAND       with JSON on standard input, for the Control Panel: internet, internet-on, internet-off,
+                                internet-app, internet-full
+  regnas-internet --off         turn it off from the terminal
+  regnas-internet --tick        every 5 minutes: is it still safe, and is the DuckDNS address still right
+  regnas-internet --refresh     after an update of this program
+
+It is off until the owner turns it on. Then one port (9447) is open for everybody: the "door" container, which has a real
+certificate and asks the Control Panel for the sign-in, always with the code from the phone. The router has to pass its port
+443 on to it. Nothing else on this server becomes reachable, and turning it off closes the port and removes the container.
+"""
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ETC, STACK, PORT = Path("/etc/regnas-control"), Path("/opt/stacks/door"), 9447
+STATE, DUCK, SHOWN, GATE = ETC / "internet.json", ETC / "duckdns-token", Path("/var/lib/regnas-home/internet.json"), Path("/var/lib/regnas-home/gate.json")
+NEVER = {"home", "gate", "door", "portainer", "wud", "ntfy"}   # these control the server, or are only meant for home
+DUCK_URL = os.environ.get("DUCK_URL", "https://www.duckdns.org")
+COMPOSE = """# REGTeches NAS - the door for visitors from the internet, made by regnas-internet (Ronald Goodchild)
+name: door
+services:
+  door:
+    image: caddy:2-alpine
+    container_name: door
+    labels:
+      wud.watch.digest: "true"
+    restart: always
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    pids_limit: 300
+    environment:
+      XDG_CONFIG_HOME: /tmp
+    tmpfs: [/tmp]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - door_data:/data
+volumes:
+  door_data:
+    name: door_data
+"""
+CADDY = """# made by regnas-internet, changes here are lost
+{
+	admin off
+	persist_config off
+	https_port %(port)d
+	auto_https disable_redirects
+	cert_issuer acme%(ca)s {
+		disable_http_challenge%(root)s
+	}
+	servers {
+		protocols h1 h2
+		max_header_size 32KB
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+
+(clean) {
+	header_up Host {http.request.hostport}
+	header_up Cookie "__Host-regnas=[^;]*(; *)?" ""
+	header_up -X-Regnas-*
+	header_down Set-Cookie "(?i)^\\s*__Host-regnas" "blocked"
+	header_down -Strict-Transport-Security
+	header_down -Clear-Site-Data
+}
+
+(ask) {
+	request_header -X-Regnas-*
+	forward_auth 127.0.0.1:9446 {
+		uri /check
+		header_up X-Regnas-Door net
+		copy_headers X-Regnas-Port X-Regnas-Tls
+	}
+	@tls header X-Regnas-Tls 1
+	reverse_proxy @tls 127.0.0.1:{http.request.header.X-Regnas-Port} {
+		import clean
+		transport http {
+			tls_insecure_skip_verify
+		}
+	}
+	reverse_proxy 127.0.0.1:{http.request.header.X-Regnas-Port} {
+		import clean
+	}
+}
+
+(safe) {
+	header -Server
+	header -Via
+	header Strict-Transport-Security "max-age=2592000"
+	header ?X-Content-Type-Options nosniff
+	header ?Referrer-Policy same-origin
+	header X-Robots-Tag "noindex, nofollow"
+}
+
+https://%(domain)s {
+	import safe
+	redir /panel /panel/
+	handle_path /panel/* {
+		request_body {
+			max_size 1MB
+		}
+		request_header -X-Regnas-Door
+		reverse_proxy 127.0.0.1:9448
+	}
+	handle {
+		request_body {
+			max_size 1MB
+		}
+		route {
+			import ask
+		}
+	}
+}
+
+# any other name gets no answer at all
+https:// {
+	abort
+}
+%(apps)s"""
+APP = """
+https://%s {
+	import safe
+	route {
+		import ask
+	}
+}
+"""
+
+
+class No(Exception):
+    pass
+
+
+def run(*cmd, timeout=60, text=None):
+    try:
+        return subprocess.run(cmd, input=text, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 99, "", str(e))
+
+
+def read(path, empty):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return empty
+
+
+def write(path, text, mode=0o600):
+    tmp = path.with_name(path.name + ".new")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "w") as f:
+        f.write(text)
+    tmp.chmod(mode)
+    tmp.replace(path)
+
+
+def state():
+    return {"on": False, "domain": "", "full": False, "apps": {}, **read(STATE, {})}
+
+
+def save(s):
+    write(STATE, json.dumps(s))
+    if s["on"]:
+        write(SHOWN, json.dumps({"domain": s["domain"], "full": s["full"], "apps": {str(a["port"]): n for n, a in s["apps"].items()}}), 0o644)
+    else:
+        SHOWN.unlink(missing_ok=True)
+
+
+def tell(title, text):
+    run("/usr/local/sbin/regnas-notify", "-", "high", "warning", f"{socket.gethostname()}: {title}", text)
+
+
+def unsafe():
+    """Why the door may not be open right now, or nothing."""
+    if not read(ETC / "two-step.json", {}).get("secret"):
+        return "The code from your phone is not set up."
+    if not (ETC / "password.json").exists() or read(ETC / "password.json", {"first": True}).get("first"):
+        return "The starting password is still in use."
+    t = run("ufw", "status").stdout
+    if "Status: active" not in t:
+        return "The firewall is off."
+    if run("nft", "list", "table", "inet", "regnas").returncode:
+        run("/usr/local/sbin/regnas-gate")
+        if run("nft", "list", "table", "inet", "regnas").returncode:
+            return "The rules that close the ports of the apps are missing."
+    for x in t.splitlines():
+        m = re.match(r"(.+?)(?: \(v6\))?\s+(?:ALLOW|LIMIT)\s+(?:IN\s+)?Anywhere", x)
+        if m and " on tailscale0" not in m[1] and not re.fullmatch(rf"{PORT}(/tcp)?", m[1]):
+            return f"The firewall lets everybody reach port {m[1]}. Limit it to your home network first."
+    return ""
+
+
+def lookup(domain):
+    try:
+        return sorted({a[4][0] for a in socket.getaddrinfo(domain, 443, socket.AF_INET, socket.SOCK_STREAM)})
+    except OSError:
+        return []
+
+
+def also_open(ip):
+    """Other ports that answer on the public address. Many routers can't show this from the inside, so nothing found proves nothing."""
+    out = []
+    for port, name in ((22, "SSH"), (445, "shared folders"), (8090, "alerts"), (9090, "Settings"), (9443, "Portainer"), (9444, "the Control Panel"), (9445, "the apps")):
+        try:
+            with socket.create_connection((ip, port), timeout=1.5):
+                out.append(f"{port} ({name})")
+        except OSError:
+            pass
+    return out
+
+
+def trusted(s, host):
+    """Does the door answer for this name with a certificate that browsers accept?"""
+    ctx = ssl.create_default_context(cafile=s["acme"]["check"]) if s.get("acme") else ssl.create_default_context()
+    try:
+        with socket.create_connection(("127.0.0.1", PORT), timeout=4) as c, ctx.wrap_socket(c, server_hostname=host):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def firewall(on):
+    rule = ("proto", "tcp", "from", "0.0.0.0/0", "to", "any", "port", str(PORT))
+    r = run("ufw", "allow", *rule, "comment", "Internet access") if on else run("ufw", "--force", "delete", "allow", *rule)
+    if on and r.returncode:
+        raise No("The firewall did not take the change: " + r.stderr.strip()[-200:])
+
+
+def start(s):
+    STACK.mkdir(mode=0o755, exist_ok=True)
+    acme = s.get("acme") or {}   # only for tests: another certificate maker
+    root = f"\n\t\ttrusted_roots /data/{acme['root']}" if acme else ""
+    write(STACK / "Caddyfile", CADDY % {"port": PORT, "ca": " " + acme["url"] if acme else "", "root": root, "domain": s["domain"], "apps": "".join(APP % f"{n}.{s['domain']}" for n in sorted(s["apps"]))}, 0o644)
+    write(STACK / "compose.yaml", COMPOSE, 0o644)
+    r = run("docker", "compose", "--project-directory", str(STACK), "--progress", "quiet", "up", "-d", "--force-recreate", timeout=100)
+    if r.returncode:
+        raise No("The door could not be started: " + r.stderr.strip()[-200:])
+
+
+def shut(s):
+    """Closes the firewall first, then the rest."""
+    firewall(False)
+    run("docker", "rm", "-f", "door")
+    shutil.rmtree(STACK, ignore_errors=True)
+    save({**s, "on": False})
+    if run("docker", "inspect", "door").returncode == 0:
+        raise No("The port is closed, but the door container could not be removed.")
+
+
+def wait_for(s, host, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        if trusted(s, host):
+            return True
+        time.sleep(2)
+    log = run("docker", "logs", "--tail", "60", "door")
+    m = re.findall(r'"detail":"([^"]{5,200})|"error":"([^"]{5,300})', log.stdout + log.stderr)
+    print("no certificate for", host, m[-3:], file=sys.stderr)
+    return False
+
+
+# ---------- what the Control Panel asks ----------
+def status(_):
+    s = state()
+    gate = read(GATE, {}).get("apps", {})
+    can = [{"port": int(p), "container": c, "name": n, "on": n in s["apps"] and s["apps"][n]["port"] == int(p)} for p, c in sorted(gate.items(), key=lambda x: int(x[0])) if c not in NEVER for n in [label(c)]]
+    return {"on": s["on"], "domain": s["domain"], "full": s["full"], "apps": can, "duck": DUCK.exists(), "port": PORT, "two": bool(read(ETC / "two-step.json", {}).get("secret")), "answers": s["on"] and trusted(s, s["domain"])}
+
+
+def label(container):
+    return re.sub(r"[^a-z0-9]+", "-", container.lower()).strip("-")[:40] or "app"
+
+
+def turn_on(d):
+    s, domain, token = state(), str(d.get("domain", "")).strip().lower().rstrip("."), str(d.get("duck", "")).strip()
+    if s["on"]:
+        raise No("It is on already.")
+    if not re.fullmatch(r"(?=.{4,200}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,30}", domain) or domain.endswith((".ts.net", ".local", ".lan", ".home")):
+        raise No("Type the address only, such as myhome.duckdns.org.")
+    if token:
+        if not domain.endswith(".duckdns.org") or not re.fullmatch(r"[0-9a-f-]{36}", token):
+            raise No("That is not a DuckDNS token, or the address does not end in .duckdns.org.")
+        write(DUCK, token)
+        if not duck(domain):
+            DUCK.unlink()
+            raise No("DuckDNS did not accept the address with that token.")
+    r = run("/usr/local/sbin/regnas-control-admin", "ssh-home", text='{"on": true}')   # nobody on the internet needs SSH
+    if '"ok": true' not in r.stdout and "Anywhere" in "".join(x for x in run("ufw", "status").stdout.splitlines() if x.startswith("22")):
+        raise No("SSH could not be limited to your home network: " + (read_text(r.stdout) or "see Security."))
+    why = unsafe()
+    if why:
+        raise No(why + " Internet access stays off.")
+    ips = lookup(domain)
+    if len(ips) != 1 or not ipaddress.ip_address(ips[0]).is_global:
+        raise No(f"{domain} does not lead to one public internet address" + (f" (found {', '.join(ips)})" if ips else "") + ". Set it to the public address of your router first.")
+    extra = also_open(ips[0])
+    if extra:
+        raise No("Your public address also answers on port " + ", ".join(extra) + ". Remove that from the port forwarding in your router first: only port 443 may be passed on.")
+    again = any(Path("/var/lib/docker/volumes/door_data/_data").rglob(domain + ".crt"))   # then a certificate proves nothing about the router
+    s = {**s, "on": True, "domain": domain, "full": False, "apps": {}}
+    try:
+        start(s)
+        firewall(True)
+        save(s)
+        if not wait_for(s, domain, 70):
+            raise No(f"No certificate came for {domain}. Let's Encrypt has to reach this server from the internet: check that your router passes outside port 443 (TCP) on to port {PORT} of this server, and that your provider allows it.")
+    except BaseException:
+        shut(s)
+        raise
+    tell("Internet access is on", f"The NAS can now be reached at https://{domain}. Signing in there always needs the code from your phone.")
+    if again:
+        return {"text": f"On, with the certificate from last time. Check it from outside: open https://{domain} on your phone with Wi-Fi off."}
+    return {"text": f"It works: https://{domain}"}
+
+
+def read_text(answer):
+    try:
+        return json.loads(answer).get("text", "")
+    except ValueError:
+        return ""
+
+
+def turn_off(_):
+    s = state()
+    was = s["on"]
+    shut(s)
+    DUCK.unlink(missing_ok=True)
+    if was:
+        tell("Internet access is off", "The NAS can only be reached at home and over Tailscale now.")
+    return {"text": "Internet access is off. You can remove the port forwarding from your router too."}
+
+
+def pick(d):
+    s, name = state(), str(d.get("name", ""))
+    if not s["on"]:
+        raise No("Turn internet access on first.")
+    if d.get("on"):
+        a = next((a for a in status({})["apps"] if a["container"] == name and a["port"] == d.get("port")), None)
+        if not a:
+            raise No("That app is not running, or it may not be opened to the internet.")
+        host = f"{a['name']}.{s['domain']}"
+        if lookup(host) != lookup(s["domain"]):
+            raise No(f"{host} does not lead to your router yet. Add that name where you manage {s['domain']}. DuckDNS does this by itself.")
+        new = {**s, "apps": {**s["apps"], a["name"]: {"container": name, "port": a["port"]}}}
+        start(new)
+        save(new)
+        if not wait_for(new, host, 60):
+            start(s)
+            save(s)
+            raise No(f"No certificate came for {host}, so the app stays closed.")
+        return {"text": f"Open at https://{host}, after signing in"}
+    new = {**s, "apps": {k: v for k, v in s["apps"].items() if v["container"] != name}}
+    start(new)
+    save(new)
+    return {"text": "Closed to the internet"}
+
+
+def full(d):
+    s = state()
+    save({**s, "full": bool(d.get("on")) and s["on"]})
+    return {"text": "Everything works from the internet now" if d.get("on") else "Terminal, drives, users and installs only work at home now"}
+
+
+# ---------- every five minutes ----------
+def duck(domain):
+    """DuckDNS keeps the name on the address of the router, which the provider can change."""
+    try:
+        q = urllib.parse.urlencode({"domains": domain.removesuffix(".duckdns.org").rsplit(".", 1)[-1], "token": DUCK.read_text().strip(), "ip": ""})
+        with urllib.request.urlopen(f"{DUCK_URL}/update?{q}", timeout=15) as r:
+            return r.read(10).strip() == b"OK"
+    except (OSError, ValueError):
+        return False
+
+
+def tick():
+    s = state()
+    rule = re.search(rf"^{PORT}(/tcp)?\s", run("ufw", "status").stdout, re.M)
+    if not s["on"]:
+        if rule or STACK.exists():   # an older backup was put back
+            shut(s)
+            print("closed what was left open")
+        return
+    why = unsafe() or ("" if rule else "The settings were put back from a backup.")
+    if why:
+        time.sleep(20)   # an update may be busy with it
+        why = unsafe() or ("" if rule else why)
+    if why:
+        shut(s)
+        tell("Internet access was turned off", why + " It was closed to be safe. Turn it on again in the Control Panel when that is solved.")
+        print("turned off:", why)
+        return
+    if DUCK.exists() and not duck(s["domain"]):
+        print("DuckDNS did not take the address")
+
+
+COMMANDS = {"internet": status, "internet-on": turn_on, "internet-off": turn_off, "internet-app": pick, "internet-full": full}
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    what = (sys.argv[1:] or [""])[0]
+    with open("/run/regnas-internet.lock", "w") as lock:
+        if what != "internet":
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        if what == "--tick":
+            tick()
+        elif what == "--off":
+            print(turn_off({})["text"])
+        elif what == "--refresh":
+            if state()["on"]:
+                start(state())
+        elif what in COMMANDS:
+            try:
+                print(json.dumps({"ok": True, **COMMANDS[what](json.loads(sys.stdin.read() or "{}"))}))
+            except No as e:
+                print(json.dumps({"ok": False, "text": str(e)}))
+        else:
+            sys.exit(__doc__)

@@ -446,7 +446,7 @@ def remote(_):
     s = d.get("Self") or {}
     serve = parsed(run("tailscale", "serve", "status", "--json"), {}) or {}
     return {"installed": shutil.which("tailscale") is not None, "on": d.get("BackendState") == "Running", "state": d.get("BackendState", "Not running"), "name": str(s.get("DNSName", "")).rstrip("."), "ip": next(iter(s.get("TailscaleIPs") or []), ""), "expires": stamp(s.get("KeyExpiry")),
-            "public": any((serve.get("AllowFunnel") or {}).values()), "network": lan(), "ports": ports(),
+            "internet": parsed(run("/usr/local/sbin/regnas-internet", "internet", text="{}"), {}), "public": any((serve.get("AllowFunnel") or {}).values()), "network": lan(), "ports": ports(),
             "devices": sorted(({"name": str(p.get("DNSName", "")).split(".")[0] or p.get("HostName"), "os": p.get("OS", ""), "online": bool(p.get("Online")), "seen": stamp(p.get("LastSeen")), "ip": next(iter(p.get("TailscaleIPs") or []), "")} for p in (d.get("Peer") or {}).values()), key=lambda p: (not p["online"], p["name"]))}
 
 

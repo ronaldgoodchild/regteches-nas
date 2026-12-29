@@ -23,7 +23,7 @@ Turns a fresh Ubuntu or Debian server into a NAS you run from your browser. By *
 
 - A **fresh** server (or virtual machine) with **Ubuntu 24.04 or newer**, or **Debian 12 or newer**, with an Intel or AMD processor
 - 2 GB of memory (4 GB is better) and 10 GB of free space on the system drive
-- A home network behind a router. **Don't put this on a server with a public internet address**, and don't open its ports in your router. It is not made for that yet, and the installer refuses to run there. Use Tailscale to reach it from outside (Control Panel, External Access)
+- A home network behind a router. **Don't put this on a server with a public internet address**, the installer refuses to run there. To reach it from outside, use Tailscale, or the internet door described below
 
 ## Install
 
@@ -58,6 +58,21 @@ It asks for a starting password and your time zone, then works by itself for a f
 | `sudo regnas-restore` | Puts a settings backup back |
 
 Run `install.sh` again to update. Your files, apps, drives and password stay.
+
+## 🌐 Reach it from outside
+
+It is off until you choose one, in the Control Panel under External Access.
+
+- **Tailscale (safest).** Your own devices connect privately. Nothing is opened in your router, and nobody else can see the server.
+- **Open to the internet (beta).** For when you can't use Tailscale. You open the NAS in any browser with an address of your own, such as `myhome.duckdns.org`.
+  - Signing in always needs your password **and** a 6-digit code from an app on your phone. Every sign-in from the internet sends an alert.
+  - In your router you pass on one port: outside 443 (TCP) to port 9447 of the server. Never pass on another port, and don't use DMZ.
+  - You need an address that leads to your router, and you agree to the terms of Let's Encrypt, which makes the certificate.
+  - The Terminal, drives, users, shared folders, security and installing apps only work at home, unless you allow them. Apps stay closed until you pick them, and Portainer can't be picked.
+  - It turns itself off when something is no longer safe, for example when the firewall is off or another port is open to everybody.
+  - Turn it off with one button, or with `sudo regnas-menu` on the server. That menu also helps when you lost your phone.
+  - Phone apps that talk to one app (Immich, for example) usually can't get past the sign-in page. Use Tailscale for those.
+  - It was attacked in tests, but has not been checked by an independent expert yet. No open port is ever completely safe.
 
 ## Good to know
 

@@ -1,0 +1,7 @@
+[Unit]
+Description=Look every 5 minutes whether the internet door is still safe
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target

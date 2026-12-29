@@ -1,0 +1,6 @@
+[Unit]
+Description=REGTeches NAS - is the internet door still safe
+After=docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/regnas-internet --tick

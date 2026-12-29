@@ -36,7 +36,7 @@ NEW=1; [ -f /etc/regnas-control/password.json ] && NEW=
 if [ -n "$NEW" ]; then
   (($(df -B1 --output=avail / | tail -1) > 10000000000)) || stop "The system drive needs at least 10 GB of free space."
   # an earlier try that stopped halfway holds some of these ports itself
-  [ -f /etc/systemd/system/regnas-control.service ] || for p in 80 443 3000 8085 8090 8480 9443 9444 9445 9446; do [ -z "$(ss -Hltn "sport = :$p")" ] || stop "Something already uses port $p. This needs a fresh server."; done
+  [ -f /etc/systemd/system/regnas-control.service ] || for p in 80 443 3000 8085 8090 8480 9443 9444 9445 9446 9447 9448; do [ -z "$(ss -Hltn "sport = :$p")" ] || stop "Something already uses port $p. This needs a fresh server."; done
 fi
 
 # ---------- questions, all at the start ----------
@@ -80,7 +80,7 @@ apt(){ apt-get -q -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confd
 step "📦 Installing the system parts"
 systemctl mask --runtime --now smbd.service >/dev/null 2>&1   # not before its settings are there
 try apt update || stop "The package lists could not be downloaded. See $LOG."
-must try apt install --no-install-recommends ca-certificates curl openssl sudo samba mdadm smartmontools rsync zstd git ufw nftables python3-yaml python3 iproute2 iputils-ping fdisk parted e2fsprogs pciutils usbutils unattended-upgrades avahi-daemon kmod cockpit-ws cockpit-bridge cockpit-system cockpit-storaged cockpit-packagekit
+must try apt install --no-install-recommends ca-certificates curl openssl sudo samba mdadm smartmontools rsync zstd git ufw nftables qrencode python3-yaml python3 iproute2 iputils-ping fdisk parted e2fsprogs pciutils usbutils unattended-upgrades avahi-daemon kmod cockpit-ws cockpit-bridge cockpit-system cockpit-storaged cockpit-packagekit
 systemctl unmask --runtime smbd.service
 [ "$(timedatectl show -p CanNTP --value)" = yes ] || apt install --no-install-recommends systemd-timesyncd
 timedatectl set-ntp true
@@ -187,15 +187,21 @@ must ufw --force enable; systemctl enable --now ufw
 
 step "⬇️  Downloading the apps"
 P=(); for a in home gate files ntfy portainer wud; do (try docker compose --project-directory $S/$a --progress plain pull) & P+=($!); done
-for p in "${P[@]}"; do wait "$p" || stop "Not every app could be downloaded. Check the internet connection and run this again."; done
+MISS=0; for p in "${P[@]}"; do wait "$p" || MISS=1; done
+if ((MISS)); then  # an update can go on with the apps that are here already
+  for a in home gate files ntfy portainer wud; do for i in $(docker compose --project-directory $S/$a config --images); do
+    docker image inspect "$i" >/dev/null 2>&1 || stop "Not every app could be downloaded ($i). Check the internet connection and run this again. If it goes wrong again: Docker Hub only allows a number of downloads in a few hours for each home, so try it later today."
+  done; done
+  echo "   ⚠️  Newer versions of the apps could not be downloaded now, so the ones that are here stay in use." >&3
+fi
 
 step "🚀 Starting everything"
-must systemctl enable --now regnas-containers regnas-installer regnas-control regnas-health regnas-backup.timer regnas-address.timer
+must systemctl enable --now regnas-containers regnas-installer regnas-control regnas-health regnas-backup.timer regnas-address.timer regnas-internet.timer
 [ -n "$NEW" ] || systemctl restart regnas-containers regnas-installer regnas-control regnas-health
 for i in $(seq 30); do [ -s /etc/regnas-control/gate/own.pem ] && break; sleep 1; done
 regnas-address --start || stop "The password for the alerts could not be set. See $LOG."
 for a in home gate files ntfy portainer; do must docker compose --project-directory $S/$a --progress plain up -d; done
-docker restart home gate; regnas-gate
+docker restart home gate; regnas-gate; regnas-internet --refresh
 if [ -n "$NEW" ]; then
   OUT=$(printf %s "$PW" | python3 -c 'import json,sys; print(json.dumps({"new": sys.stdin.read()}))' | regnas-password --start); echo "$OUT"
   grep -q '"ok": true' <<<"$OUT" || stop "The starting password could not be set. See $LOG."

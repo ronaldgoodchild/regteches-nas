@@ -11,7 +11,7 @@ if [ "${1:-}" = --short ]; then addresses; first && echo "  ${Y}⚠️  Still us
 while true; do
   echo; echo "${B}━━━ 🛠️  REGTeches NAS on $(hostname) ━━━${N}"; addresses; echo
   first && { echo "  ${Y}⚠️  You are still using the starting password.${N}"; echo "  ${Y}   Choose 1 to change it now. The Control Panel asks for it too.${N}"; echo; }
-  echo "  1) 🔑 Change the password"; echo "  2) 🩺 Check that everything works"; echo "  3) 💾 Back up the settings now"; echo "  4) ♻️  Put a backup back"; echo "  5) 🔄 Restart the server"; echo "  0) Close this menu"; echo
+  echo "  1) 🔑 Change the password"; echo "  2) 🩺 Check that everything works"; echo "  3) 💾 Back up the settings now"; echo "  4) ♻️  Put a backup back"; echo "  5) 🔄 Restart the server"; echo "  6) 🌐 Turn internet access off"; echo "  7) 📱 Lost your phone: stop asking for the code"; echo "  0) Close this menu"; echo
   read -rp "  Your choice: " c || exit 0
   case $c in
     1) regnas-password;;
@@ -23,6 +23,8 @@ print("\n  No problems found." if not p else "\n  To look at:"); [print("  -",x[
     3) systemctl start regnas-backup && echo "  ${G}Done.${N}" || echo "  It failed. See: journalctl -u regnas-backup";;
     4) regnas-restore;;
     5) read -rp "  Restart now? (y/n) " a; [ "$a" = y ] && { systemctl reboot; exit 0; };;
+    6) regnas-internet --off;;
+    7) read -rp "  This also turns internet access off. Go on? (y/n) " a; [ "$a" = y ] && { regnas-internet --off; rm -f /etc/regnas-control/two-step.json; echo "  ${G}Signing in only asks for the password now.${N}"; };;
     0|q|"") exit 0;;
   esac
 done
